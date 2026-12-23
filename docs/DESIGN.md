@@ -25,6 +25,8 @@ Values live in [`theme.rs`](../crates/app/src/theme.rs); this page says why they
 4. **Text never sits on the bare wallpaper.** There is always a wash between them, dark enough for 4.5:1.
 5. **The dialog holds the keyboard.** While it is open, Tab stays inside it, and Enter on its own deletes nothing.
 6. **Movement only shows work in progress.** Nothing slides in for show.
+7. **Say when a change counts.** A new display scale shows from the next start, so the text under it says that, and says to wait while the
+   desktop has not noticed yet.
 
 ## Colour
 
@@ -49,6 +51,7 @@ Values live in [`theme.rs`](../crates/app/src/theme.rs); this page says why they
 * Spacing steps: 4, 8, 12, 16, 24.
 * Radii: window 14, panel and dialog 12, rows and buttons 8, pills round.
 * Heights: top bar 56, toolbar 46, list row 42, sidebar row 34, status bar 32.
+* Choices lie in a darker tray, the chosen one on lit glass. More than fit in a row stand in a grid of equal columns.
 * Shadows only under what floats: the window, the dialog and notices.
 
 ## Type

@@ -96,6 +96,8 @@ fn convert(s: Snap) -> Option<App> {
         tokens,
         locked: None,
         note: None,
+        scalable: false,
+        scale: None,
         handle: Handle::Snap { name: s.name },
     })
 }
