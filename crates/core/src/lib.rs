@@ -14,6 +14,7 @@ pub mod leftovers;
 pub mod plan;
 pub mod remove;
 pub mod running;
+pub mod scale;
 pub mod scan;
 pub mod snap;
 pub mod trash;
@@ -119,6 +120,9 @@ pub struct App {
     pub locked: Option<String>,
     /// Something worth knowing, such as a launcher whose program is gone.
     pub note: Option<String>,
+    /// It has a launcher and opens windows, so it can be given a scale of its own.
+    pub scalable: bool,
+    pub scale: Option<scale::Scale>,
 }
 
 impl App {
@@ -185,6 +189,8 @@ pub(crate) mod testing {
             command_line: false,
             locked: None,
             note: None,
+            scalable: false,
+            scale: None,
         }
     }
 

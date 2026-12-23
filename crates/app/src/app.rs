@@ -11,7 +11,7 @@ use crate::{
     theme::{DETAILS, Desktop, Glass, PANEL_RADIUS, Palette, RADIUS, ROW, SHADOW, SIDEBAR, TOOLBAR, TOP_BAR, WINDOW_RADIUS},
     ui::{self, Picture, app_icon, bar, icon, icon_button, spinner, tip},
 };
-use app_terminator_core::{App, Source, env::Env, human_size, plan::Plan, remove, remove::Progress, scan};
+use app_terminator_core::{App, Source, env::Env, human_size, plan::Plan, remove, remove::Progress, scale, scan};
 use gpui::{
     AnyElement, BoxShadow, Context, CursorStyle, Decorations, Entity, FocusHandle, Focusable as _, FontWeight, HitboxBehavior, MouseButton, Orientation,
     Pixels, Point, RenderImage, ResizeEdge, Role, ScrollStrategy, SharedString, Size, SvgRenderer, Task, UniformListScrollHandle, Window, WindowAppearance,
@@ -46,15 +46,19 @@ pub struct Terminator {
     desktop: Desktop,
     pub apps: Arc<Vec<App>>,
     /// Places in `apps` of the rows shown.
-    rows: Vec<usize>,
+    pub rows: Vec<usize>,
     pub pictures: HashMap<String, Picture>,
     loading: bool,
+    /// Runs while the desktop has not noticed a changed scale yet.
+    pub scale_settles: Option<Task<()>>,
+    /// Counts what makes earlier scans out of date: changes, and later scans.
+    scan: usize,
     filter: Filter,
     sort: Sort,
-    selected: Option<String>,
+    pub selected: Option<String>,
     on_settings: bool,
     search: Entity<TextInput>,
-    scroll: UniformListScrollHandle,
+    pub scroll: UniformListScrollHandle,
     pub focus: FocusHandle,
     pub dialog: Option<Dialog>,
     pub jobs: HashMap<String, Job>,
@@ -103,6 +107,8 @@ impl Terminator {
             rows: Vec::new(),
             pictures: HashMap::new(),
             loading: false,
+            scale_settles: None,
+            scan: 0,
             filter: Filter::All,
             sort: Sort { column: Column::Name, reversed: false },
             selected: None,
@@ -132,6 +138,7 @@ impl Terminator {
             Some(apps) => this.show_apps(apps, cx),
             None => this.rescan(window, cx),
         }
+        this.refresh_scales(cx);
         this
     }
 
@@ -158,6 +165,8 @@ impl Terminator {
             return;
         }
         self.loading = true;
+        self.scan += 1;
+        let scan = self.scan;
         let (env, early) = (self.env.clone(), self.early.apps.take());
         let found = cx.background_spawn(async move {
             match early {
@@ -169,7 +178,11 @@ impl Terminator {
         cx.spawn_in(window, async move |this, cx| {
             let apps = found.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.show_apps(apps, cx);
+                if this.scan == scan {
+                    this.show_apps(apps, cx);
+                } else {
+                    this.loading = false;
+                }
                 if let Some(name) = this.ask_first.take() {
                     let wanted = this.apps.iter().find(|a| a.identifier() == name).or_else(|| this.apps.iter().find(|a| a.name.eq_ignore_ascii_case(&name)));
                     match wanted.cloned() {
@@ -232,7 +245,7 @@ impl Terminator {
         .detach();
     }
 
-    fn update_rows(&mut self, cx: &mut Context<Self>) {
+    pub fn update_rows(&mut self, cx: &mut Context<Self>) {
         let query = self.search.read(cx).text().to_owned();
         self.rows = list::visible(&self.apps, self.filter, &query, self.sort);
         cx.notify();
@@ -243,6 +256,12 @@ impl Terminator {
         self.on_settings = false;
         self.update_rows(cx);
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    pub fn select(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected = Some(key);
+        window.focus(&self.focus.clone(), cx);
+        cx.notify();
     }
 
     fn selected_app(&self) -> Option<&App> {
@@ -376,14 +395,28 @@ impl Terminator {
         }
     }
 
-    fn rescan_quietly(&mut self, cx: &mut Context<Self>) {
+    /// Launchers made for a scale are copies: the originals may have been updated or removed since.
+    fn refresh_scales(&self, cx: &mut Context<Self>) {
+        let env = self.env.clone();
+        let changed = cx.background_spawn(async move { scale::refresh_all(&env) });
+        cx.spawn(async move |this, cx| {
+            if changed.await {
+                let _ = this.update(cx, |this, cx| this.rescan_quietly(cx));
+            }
+        })
+        .detach();
+    }
+
+    pub fn rescan_quietly(&mut self, cx: &mut Context<Self>) {
+        self.scan += 1;
+        let scan = self.scan;
         let env = self.env.clone();
         let found = cx.background_spawn(async move { scan::scan(&env) });
         cx.spawn(async move |this, cx| {
             let apps = found.await;
             let _ = this.update(cx, |this, cx| {
                 // (a removal that began meanwhile makes this list old; its own scan is on the way)
-                if !this.working {
+                if !this.working && this.scan == scan {
                     this.apps = Arc::new(apps);
                     this.update_rows(cx);
                 }
@@ -720,6 +753,8 @@ impl Terminator {
             .child(div().flex().flex_col().gap(px(2.)).children(sources))
             .child(section("Without a window"))
             .child(link("command-line", "terminal", Filter::CommandLine, cx))
+            .child(section("On screen"))
+            .child(link("display-scale", "scaling", Filter::Scaled, cx))
             .child(div().flex_1())
             .child(div().h(px(1.)).mx(px(2.)).mb(px(8.)).bg(p.divider))
             .child(item("open-settings", "settings", "Settings", self.on_settings, None).on_click(cx.listener(|this, _, _, cx| {
@@ -765,6 +800,9 @@ impl Terminator {
         let p = *p;
         if self.rows.is_empty() {
             return self.render_empty(&p, cx);
+        }
+        if self.filter == Filter::Scaled {
+            return self.render_scaled(&p, window, cx);
         }
         let head = |id: &'static str, label: &'static str, column: Column, cx: &mut Context<Self>| {
             let on = self.sort.column == column;
@@ -891,11 +929,7 @@ impl Terminator {
                     .when(on, |d| d.bg(p.pressed))
                     .when(!on, |d| d.hover(move |s| s.bg(p.hover)))
                     .when(job.is_some(), |d| d.opacity(0.6))
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.selected = Some(key.clone());
-                        w.focus(&this.focus.clone(), cx);
-                        cx.notify();
-                    }))
+                    .on_click(cx.listener(move |this, _, w, cx| this.select(key.clone(), w, cx)))
                     .child(app_icon(self.pictures.get(&app.key), &app.name, app.command_line, 26., &p))
                     .child(
                         div()
@@ -907,6 +941,7 @@ impl Terminator {
                             .items_center()
                             .gap(px(10.))
                             .child(div().flex_none().max_w(gpui::relative(0.75)).truncate().font_weight(FontWeight::MEDIUM).child(app.name.clone()))
+                            .children(app.scale.map(|scale| self.render_scale_badge(scale, &p)))
                             .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(p.text_3).child(aside)),
                     )
                     .when(wide, |d| d.child(div().w(px(92.)).flex_none().text_size(px(12.)).text_color(p.text_2).child(app.source.label())))
@@ -926,7 +961,7 @@ impl Terminator {
             .into_any_element()
     }
 
-    fn render_scrollbar(&self, p: &Palette) -> AnyElement {
+    pub fn render_scrollbar(&self, p: &Palette) -> AnyElement {
         let (scroll, color) = (self.scroll.clone(), p.text_3.opacity(0.7));
         // Drawn from where the list is now, after it has been laid out.
         canvas(
@@ -963,6 +998,9 @@ impl Terminator {
                 format!("Nothing found for “{query}”"),
                 if self.filter == Filter::All { "Try part of the name.".into() } else { format!("Only “{}” was searched.", self.filter.title()) },
             )
+        } else if self.filter == Filter::Scaled {
+            let text = "They all follow the screen. Select an app to give it another scale in the panel on the right.".to_owned();
+            (Some("scaling"), "No app has its own scale".to_owned(), text)
         } else {
             (Some("package"), "Nothing here".to_owned(), "No application on this computer was installed this way.".to_owned())
         };
@@ -979,6 +1017,12 @@ impl Terminator {
             })
             .child(div().pt(px(4.)).text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(title))
             .child(div().text_size(px(12.)).text_color(p.text_2).child(text))
+            .when(!self.loading && query.is_empty() && self.filter == Filter::Scaled, |d| {
+                d.child(div().pt(px(8.)).child(ui::button("choose-app", "Choose an app", ui::Kind::Plain, true, p).on_click(cx.listener(|this, _, w, cx| {
+                    this.change_prefs(|prefs| prefs.details = true, w, cx);
+                    this.show(Filter::All, cx);
+                }))))
+            })
             .into_any_element()
     }
 
@@ -1038,6 +1082,7 @@ impl Terminator {
                     .child(fact("Updated", list::when(app.changed, now())))
                     .children(place.as_ref().map(|path| fact("Location", self.env.tilde(path)))),
             )
+            .when(app.scalable, |d| d.child(self.render_scale(&app, &p, cx)))
             .children(app.locked.clone().or(app.note.clone()).map(|text| {
                 let picture = if app.locked.is_some() { "lock" } else { "info" };
                 div()
@@ -1118,6 +1163,7 @@ impl Terminator {
             .text_size(px(12.))
             .text_color(p.text_2)
             .child(div().flex_1().child(left))
+            .when(self.filter == Filter::Scaled && !self.on_settings && count > 0, |d| d.child(self.render_when_it_counts(p)))
             .children(job.map(|job| {
                 div()
                     .flex()

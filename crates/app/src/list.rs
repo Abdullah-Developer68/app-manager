@@ -8,6 +8,8 @@ pub enum Filter {
     All,
     From(Source),
     CommandLine,
+    /// Those with a display scale of their own.
+    Scaled,
 }
 
 impl Filter {
@@ -17,6 +19,7 @@ impl Filter {
             Filter::From(Source::Manual) => "Installed by hand",
             Filter::From(source) => source.label(),
             Filter::CommandLine => "Command line",
+            Filter::Scaled => "Display scale",
         }
     }
 
@@ -25,6 +28,7 @@ impl Filter {
             Filter::All => true,
             Filter::From(source) => app.source == source,
             Filter::CommandLine => app.command_line,
+            Filter::Scaled => app.scale.is_some(),
         }
     }
 }
@@ -120,7 +124,10 @@ pub fn when(then: Option<u64>, now: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use app_terminator_core::Handle;
+    use app_terminator_core::{
+        Handle,
+        scale::{Reach, Scale},
+    };
 
     fn app(name: &str, package: &str, size: Option<u64>, summary: &str) -> App {
         App {
@@ -137,6 +144,8 @@ mod tests {
             programs: Vec::new(),
             tokens: Vec::new(),
             command_line: package == "gh",
+            scalable: package != "gh",
+            scale: (package == "cursor").then_some(Scale { percent: 100, reach: Reach::App }),
             locked: None,
             note: None,
         }
@@ -166,6 +175,7 @@ mod tests {
         assert_eq!(names(Filter::All, "code grok", BY_NAME), ["Grok Build"], "every word, anywhere");
         assert!(names(Filter::All, "code nothing", BY_NAME).is_empty());
         assert_eq!(names(Filter::CommandLine, "", BY_NAME), ["gh"]);
+        assert_eq!(names(Filter::Scaled, "", BY_NAME), ["Grok Build"]);
     }
 
     #[test]

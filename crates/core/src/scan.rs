@@ -52,6 +52,7 @@ pub fn scan(env: &Env) -> Vec<App> {
     let Sorter { mut apps, named, .. } = sorter;
     for (key, app) in &mut apps {
         if let Some(launcher) = named.get(key) {
+            app.scale = launcher.scale.filter(|_| app.scalable);
             let from_launcher = app.source != Source::Flatpak && app.source != Source::Snap;
             if from_launcher || app.name.is_empty() {
                 app.name = launcher.name.clone();
@@ -125,7 +126,7 @@ impl Sorter<'_> {
     fn find_owners<'b>(&mut self, launchers: impl Iterator<Item = &'b Launcher>, images: &[PathBuf]) {
         let mut ask: Vec<PathBuf> = images.to_vec();
         for launcher in launchers {
-            ask.push(launcher.path.clone());
+            ask.push(launcher.origin().into());
             if let Some(program) = launcher.program(self.env) {
                 ask.extend(program.canonicalize());
                 ask.push(program);
@@ -152,6 +153,7 @@ impl Sorter<'_> {
         if !app.launchers.contains(&launcher.path) {
             app.launchers.push(launcher.path.clone());
         }
+        app.scalable |= launcher.visible && !launcher.terminal && launcher.program(env).is_some();
         // Flatpak and Snap already told us all there is to know about names.
         if !matches!(app.source, Source::Flatpak) {
             app.tokens.push(launcher.id.trim_start_matches(&format!("{}_", app.identifier())).to_owned());
@@ -186,7 +188,7 @@ impl Sorter<'_> {
         }
         let program = launcher.program(self.env);
         let real = program.as_ref().and_then(|p| p.canonicalize().ok());
-        let package = self.owner(&launcher.path).or_else(|| {
+        let package = self.owner(launcher.origin()).or_else(|| {
             let owner = real.as_ref().and_then(|p| self.owner(p)).or_else(|| program.as_ref().and_then(|p| self.owner(p)))?;
             let name = program.as_ref()?.file_name()?.to_string_lossy();
             // `steam steam://rungameid/1` is a game, not Steam; `brave --app-id=…` is a web page, not Brave.
@@ -228,6 +230,8 @@ impl Sorter<'_> {
             command_line: false,
             locked: None,
             note: None,
+            scalable: false,
+            scale: None,
         }
     }
 

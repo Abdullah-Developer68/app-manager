@@ -1,6 +1,9 @@
 //! Launchers: the `.desktop` files behind the applications menu.
 
-use crate::env::Env;
+use crate::{
+    env::Env,
+    scale::{self, Scale},
+};
 use std::{
     collections::HashSet,
     ffi::OsStr,
@@ -15,7 +18,13 @@ pub struct Launcher {
     pub name: String,
     pub comment: String,
     pub icon: String,
+    /// The command, without what gives it a scale of its own.
     pub exec: Vec<String>,
+    pub scale: Option<Scale>,
+    /// The launcher this is a copy of, made to give it a scale of its own.
+    pub original: Option<PathBuf>,
+    /// Runs inside a terminal window.
+    pub terminal: bool,
     pub wm_class: String,
     pub flatpak: Option<String>,
     pub snap: Option<String>,
@@ -49,8 +58,16 @@ pub fn parse(path: &Path, text: &str, locale: &str) -> Option<Launcher> {
             _ if !tag.is_empty() => {}
             "Type" => kind = value,
             "Icon" => out.icon = value,
-            "Exec" => out.exec = split_exec(&value),
+            "Exec" => {
+                out.exec = split_exec(&value);
+                if let Some((scale, words)) = scale::lead(&out.exec) {
+                    out.scale = Some(scale);
+                    out.exec.drain(..words);
+                }
+            }
             "StartupWMClass" => out.wm_class = value,
+            "Terminal" => out.terminal = value == "true",
+            "X-AppTerminator-Original" => out.original = Some(value.into()),
             "NoDisplay" | "Hidden" if value == "true" => out.visible = false,
             "X-Flatpak" => out.flatpak = Some(value),
             "X-SnapInstanceName" => out.snap = Some(value),
@@ -116,6 +133,11 @@ pub fn split_exec(line: &str) -> Vec<String> {
 }
 
 impl Launcher {
+    /// The launcher that came with the application.
+    pub fn origin(&self) -> &Path {
+        self.original.as_ref().unwrap_or(&self.path)
+    }
+
     /// The command without a leading `env NAME=value …`.
     pub fn command(&self) -> &[String] {
         let mut words = &self.exec[..];
@@ -145,16 +167,21 @@ pub fn collect(env: &Env) -> (Vec<Launcher>, Vec<Launcher>) {
     let locale = locale.unwrap_or_default();
     let (mut shown, mut shadowed, mut seen) = (Vec::new(), Vec::new(), HashSet::new());
     for dir in &env.data_dirs {
-        let mut files = Vec::new();
-        walk(&dir.join("applications"), 0, &mut files);
-        files.sort();
-        for path in files {
+        for path in files(&dir.join("applications")) {
             let Ok(text) = std::fs::read_to_string(&path) else { continue };
             let Some(launcher) = parse(&path, &text, &locale) else { continue };
             if seen.insert(launcher.id.clone()) { shown.push(launcher) } else { shadowed.push(launcher) }
         }
     }
     (shown, shadowed)
+}
+
+/// The launchers in a folder and those below it.
+pub fn files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    walk(dir, 0, &mut files);
+    files.sort();
+    files
 }
 
 fn walk(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {

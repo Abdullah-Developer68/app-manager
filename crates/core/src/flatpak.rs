@@ -35,6 +35,8 @@ fn parse(line: &str, user_root: &std::path::Path) -> Option<App> {
         // A named installation other than these two is set up by an administrator.
         locked: (!matches!(installation.as_str(), "system" | "user")).then(|| format!("It is in the “{installation}” Flatpak installation.")),
         note: None,
+        scalable: false,
+        scale: None,
         handle: Handle::Flatpak { id, branch, system },
     })
 }

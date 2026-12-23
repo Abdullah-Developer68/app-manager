@@ -35,6 +35,7 @@ const FILES: &[(&str, &[u8])] = icons![
     "loader",
     "contrast",
     "sparkles",
+    "scaling",
 ];
 const LOGO: (&str, &[u8]) = ("logo.svg", include_bytes!("../../../assets/icon.svg"));
 

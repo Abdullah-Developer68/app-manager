@@ -1,0 +1,11 @@
+[package]
+name = "wl_drm"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+publish = false
+
+[dependencies]
+wayland-client = "0.31.11"
+wayland-scanner = "0.31.7"
+wayland-server = "0.31.10"

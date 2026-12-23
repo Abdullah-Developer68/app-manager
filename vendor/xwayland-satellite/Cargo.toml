@@ -1,0 +1,29 @@
+[package]
+name = "xwayland-satellite"
+version = "0.8.3"
+authors = ["Shawn Wallace"]
+license = "MPL-2.0"
+description = "Rootless Xwayland for any Wayland desktop, changed to run one app at its own scale: see CHANGES.md"
+edition = "2024"
+rust-version = "1.85.0"
+publish = false
+
+[lib]
+
+[dependencies]
+ab_glyph = "0.2.32"
+bitflags = "2.5.0"
+hecs = { version = "0.10.5", features = ["macros"] }
+log = "0.4.21"
+macros = { path = "macros" }
+num_enum = "0.7.4"
+rustix = { version = "1.1.2", features = ["event"] }
+smithay-client-toolkit = { version = "0.20.0", default-features = false }
+tiny-skia = "0.11.4"
+wayland-client = "0.31.11"
+wayland-cursor = "0.31.11"
+wayland-protocols = { version = "0.32.9", features = ["client", "server", "staging", "unstable"] }
+wayland-server = "0.31.10"
+wl_drm = { path = "wl_drm" }
+xcb = { version = "1.7.0", features = ["composite", "randr", "res"] }
+xcb-util-cursor = "0.4"

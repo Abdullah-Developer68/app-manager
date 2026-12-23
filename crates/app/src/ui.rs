@@ -96,38 +96,67 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Ki
 
 /// A row of choices of which one is picked.
 pub fn segmented<T: Copy + PartialEq + 'static>(
-    id: &'static str,
+    id: impl Into<ElementId>,
     options: &[(T, &'static str)],
     chosen: T,
     p: &Palette,
     pick: impl Fn(T, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let id = id.into();
+    choices(id.clone(), p).flex().flex_none().children(options_of(id, options, chosen, p, pick).map(|option| option.px(px(12.))))
+}
+
+/// The same in `columns` of equal width, for more choices than fit in a row.
+pub fn choice_grid<T: Copy + PartialEq + 'static>(
+    id: impl Into<ElementId>,
+    columns: u16,
+    options: &[(T, &'static str)],
+    chosen: T,
+    p: &Palette,
+    pick: impl Fn(T, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let id = id.into();
+    choices(id.clone(), p).grid().grid_cols(columns).children(options_of(id, options, chosen, p, pick).map(|option| option.justify_center()))
+}
+
+fn choices(id: ElementId, p: &Palette) -> Stateful<Div> {
+    div().id(id).role(Role::RadioGroup).p(px(3.)).gap(px(2.)).rounded(px(10.)).bg(p.pressed)
+}
+
+fn options_of<T: Copy + PartialEq + 'static>(
+    id: ElementId,
+    options: &[(T, &'static str)],
+    chosen: T,
+    p: &Palette,
+    pick: impl Fn(T, &mut Window, &mut App) + 'static,
+) -> impl Iterator<Item = Stateful<Div>> {
     let (p, pick) = (*p, Arc::new(pick));
-    div().id(id).role(Role::RadioGroup).flex().flex_none().p(px(3.)).gap(px(2.)).rounded(px(10.)).bg(p.pressed).children(options.iter().enumerate().map(
-        |(i, &(value, label))| {
-            let (on, pick) = (value == chosen, pick.clone());
-            div()
-                .when(on, glass_pill(&p))
-                .when(!on, |d| d.border_1().border_color(gpui::transparent_black()))
-                .rounded(px(7.))
-                .id((id, i))
-                .role(Role::RadioButton)
-                .aria_label(label)
-                .aria_toggled(if on { Toggled::True } else { Toggled::False })
-                .tab_index(0)
-                .h(px(28.))
-                .px(px(12.))
-                .flex()
-                .items_center()
-                .text_size(px(12.))
-                .text_color(if on { p.text } else { p.text_2 })
-                .cursor_pointer()
-                .focus_visible(move |s| s.shadow(ring(&p)))
-                .when(!on, |d| d.hover(move |s| s.text_color(p.text)))
-                .on_click(move |_: &ClickEvent, window, cx| pick(value, window, cx))
-                .child(label)
-        },
-    ))
+    options.iter().enumerate().map(move |(i, &(value, label))| {
+        let (on, pick) = (value == chosen, pick.clone());
+        div()
+            .when(on, glass_pill(&p))
+            .when(!on, |d| d.border_1().border_color(gpui::transparent_black()))
+            .rounded(px(7.))
+            .id(ElementId::from((id.clone(), i.to_string())))
+            .role(Role::RadioButton)
+            .aria_label(label)
+            .aria_toggled(if on { Toggled::True } else { Toggled::False })
+            .tab_index(0)
+            .h(px(28.))
+            .flex()
+            .items_center()
+            .text_size(px(12.))
+            .text_color(if on { p.text } else { p.text_2 })
+            .cursor_pointer()
+            .focus_visible(move |s| s.shadow(ring(&p)))
+            .when(!on, |d| d.hover(move |s| s.text_color(p.text)))
+            .on_click(move |_: &ClickEvent, window, cx| {
+                // (it may stand in a row that can be clicked as well)
+                cx.stop_propagation();
+                pick(value, window, cx);
+            })
+            .child(label)
+    })
 }
 
 pub fn checkbox(on: bool, p: &Palette) -> impl IntoElement {
