@@ -1,7 +1,7 @@
 //! Colours and measures. `docs/DESIGN.md` says what each is for.
 
-use app_terminator_core::scan::setting;
-use gpui::{Hsla, Pixels, SharedString, WindowAppearance, px, rgb};
+use app_terminator_core::scan::settings;
+use gpui::{Hsla, Pixels, SharedString, px, rgb};
 use serde::{Deserialize, Serialize};
 
 pub const WINDOW_RADIUS: Pixels = px(14.);
@@ -60,23 +60,39 @@ fn hex(color: u32, alpha: f32) -> Hsla {
     Hsla { a: alpha, ..rgb(color).into() }
 }
 
+impl Appearance {
+    pub fn is_dark(self, system: bool) -> bool {
+        match self {
+            Appearance::System => system,
+            Appearance::Dark => true,
+            Appearance::Light => false,
+        }
+    }
+}
+
 /// What the desktop looks like, read once at start.
 #[derive(Clone)]
 pub struct Desktop {
     pub font: SharedString,
+    /// Whether it is dark. Only for the first frame: the desktop tells the window itself a moment later, and again when it changes.
+    pub dark: bool,
     accent: (u32, u32),
 }
 
 impl Desktop {
     pub fn read() -> Self {
-        let font = setting("org.gnome.desktop.interface", "font-name").unwrap_or_default();
+        let settings = settings("org.gnome.desktop.interface");
+        let get = |key: &str| settings.get(key).map_or("", String::as_str);
+        let font = get("font-name");
         // `Inter Medium 10`: the size and the weight are not part of the family.
         let words: Vec<&str> = font.split_whitespace().collect();
         let end =
             words.iter().position(|w| w.parse::<f32>().is_ok() || matches!(*w, "Regular" | "Medium" | "Semi-Bold" | "Bold" | "Light")).unwrap_or(words.len());
         let font = words[..end].join(" ");
-        let theme = setting("org.gnome.desktop.interface", "gtk-theme").unwrap_or_default();
-        Self { font: if font.is_empty() { "Inter".into() } else { font.into() }, accent: accent_of(&theme) }
+        // Other desktops may leave this one behind, and say something else to the window.
+        let gnome = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.split(':').any(|d| d == "GNOME"));
+        let dark = gnome && get("color-scheme") == "prefer-dark";
+        Self { font: if font.is_empty() { "Inter".into() } else { font.into() }, dark, accent: accent_of(get("gtk-theme")) }
     }
 }
 
@@ -94,12 +110,8 @@ fn accent_of(theme: &str) -> (u32, u32) {
 }
 
 impl Palette {
-    pub fn new(choice: Appearance, glass: Glass, desktop: &Desktop, window: WindowAppearance) -> Self {
-        let dark = match choice {
-            Appearance::Dark => true,
-            Appearance::Light => false,
-            Appearance::System => matches!(window, WindowAppearance::Dark | WindowAppearance::VibrantDark),
-        };
+    pub fn new(choice: Appearance, glass: Glass, desktop: &Desktop, system_dark: bool) -> Self {
+        let dark = choice.is_dark(system_dark);
         let mut p = if dark { Self::dark(desktop.accent.0) } else { Self::light(desktop.accent.1) };
         match glass {
             Glass::Frosted => {}

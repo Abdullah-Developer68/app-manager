@@ -1,8 +1,11 @@
 //! Debian packages: read straight from dpkg's own files, so a full listing takes milliseconds.
 
+use crate::side_by_side;
 use anyhow::{Context as _, Result, bail};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
+    ffi::OsStr,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -17,6 +20,8 @@ pub struct Package {
     pub essential: bool,
     /// In bytes.
     pub size: u64,
+    /// More than one when it is installed for two architectures at once.
+    architectures: Vec<String>,
     /// It has settings files in `/etc`, which only a purge deletes.
     conffiles: bool,
     provides: Vec<String>,
@@ -106,6 +111,7 @@ impl Database {
                     "Package" => p.name = value.into(),
                     "Status" => installed = value.ends_with(" installed"),
                     "Version" => p.version = value.into(),
+                    "Architecture" => p.architectures = vec![value.into()],
                     "Section" => p.section = value.rsplit('/').next().unwrap_or(value).into(),
                     "Priority" => p.priority = value.into(),
                     "Essential" | "Protected" => p.essential |= value == "yes",
@@ -118,7 +124,12 @@ impl Database {
                 }
             }
             // (the first of two architectures wins: applications are not installed twice)
-            if installed && !p.name.is_empty() && !db.packages.contains_key(&p.name) {
+            if !installed || p.name.is_empty() {
+                continue;
+            }
+            if let Some(first) = db.packages.get_mut(&p.name) {
+                first.architectures.append(&mut p.architectures);
+            } else {
                 for name in p.provides.iter().chain([&p.name]) {
                     db.providers.entry(name.clone()).or_default().push(p.name.clone());
                 }
@@ -129,6 +140,67 @@ impl Database {
             }
         }
         db
+    }
+
+    /// Which installed package owns each of `paths`: what [`owners`] says, from the lists dpkg-query itself reads, side by side.
+    pub fn owners(&self, dpkg: &Path, paths: &[PathBuf]) -> HashMap<PathBuf, String> {
+        self.read_owners(dpkg, paths).unwrap_or_else(|| owners(paths))
+    }
+
+    fn read_owners(&self, dpkg: &Path, paths: &[PathBuf]) -> Option<HashMap<PathBuf, String>> {
+        let wanted: HashSet<&[u8]> = paths.iter().filter(|p| plain(p)).map(|p| p.as_os_str().as_bytes()).collect();
+        let mut lists: Vec<(String, PathBuf)> = Vec::new();
+        for entry in std::fs::read_dir(dpkg.join("info")).ok()?.flatten() {
+            let file = entry.file_name();
+            // `foo.list`, or `foo:amd64.list` for a package that can be installed for several architectures.
+            let name = file.to_str().and_then(|f| f.strip_suffix(".list")?.split(':').next());
+            lists.extend(name.filter(|n| self.packages.contains_key(*n)).map(|n| (n.to_owned(), entry.path())));
+        }
+        if lists.is_empty() {
+            return None;
+        }
+        lists.sort();
+        let found = side_by_side(&lists, |(_, list)| {
+            let text = std::fs::read(list).ok()?;
+            Some(text.split(|b| *b == b'\n').filter_map(|line| wanted.get(line).copied()).collect::<Vec<_>>())
+        });
+        // Two packages may list one file when the second has put its own in the place of the first one's. It is the second one's then.
+        let diversions = std::fs::read_to_string(dpkg.join("diversions")).unwrap_or_default();
+        let diversions: Vec<&str> = diversions.lines().collect();
+        let diverted: HashMap<&[u8], &str> = diversions.as_chunks().0.iter().map(|[from, _, package]| (from.as_bytes(), *package)).collect();
+        let mut owners = HashMap::new();
+        for ((name, _), paths) in lists.iter().zip(found) {
+            for path in paths? {
+                let owner = owners.entry(PathBuf::from(OsStr::from_bytes(path))).or_insert_with(|| name.clone());
+                if diverted.get(path) == Some(&name.as_str()) {
+                    owner.clone_from(name);
+                }
+            }
+        }
+        Some(owners)
+    }
+
+    /// The installed packages somebody asked for, as opposed to those that came along with another: what `apt-mark showmanual` says.
+    fn manual(&self, dpkg: &Path) -> Option<HashSet<&str>> {
+        // (apt keeps its notes next to dpkg's)
+        let Ok(states) = std::fs::read_to_string(dpkg.with_file_name("apt").join("extended_states")) else {
+            let out = Command::new("apt-mark").arg("showmanual").output().ok().filter(|o| o.status.success())?;
+            let names = String::from_utf8_lossy(&out.stdout);
+            let names = names.lines().map(|l| l.split(':').next().unwrap_or(l));
+            return Some(names.filter_map(|n| self.packages.get_key_value(n)).map(|(name, _)| name.as_str()).collect());
+        };
+        // A package for every architecture (`all`) is listed there under the computer's own one, which is that of dpkg.
+        let own = self.packages.get("dpkg")?.architectures.first()?;
+        let exact = |architecture: &str| if matches!(architecture, "" | "all" | "any") { own.clone() } else { architecture.to_owned() };
+        let mut automatic = HashSet::new();
+        for block in states.split("\n\n") {
+            let field = |key: &str| block.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(':')).map_or("", str::trim);
+            if field("Auto-Installed").parse::<i32>().is_ok_and(|reason| reason > 0) {
+                automatic.insert((field("Package"), exact(field("Architecture"))));
+            }
+        }
+        let asked_for = |p: &Package| p.architectures.iter().any(|a| !automatic.contains(&(p.name.as_str(), exact(a))));
+        Some(self.packages.values().filter(|p| asked_for(p)).map(|p| p.name.as_str()).collect())
     }
 
     /// What cannot stay when `package` goes, itself included: a quick look at dpkg's own list, for marking the packages the desktop
@@ -166,12 +238,15 @@ impl Database {
     }
 }
 
-/// Which package owns each of `paths`. Paths no package owns are left out.
+/// dpkg-query reads its arguments as patterns: a path with one of these would match other files.
+fn plain(path: &Path) -> bool {
+    path.is_absolute() && !path.to_string_lossy().contains(['*', '?', '[', '\\'])
+}
+
+/// Which package owns each of `paths`, asked from dpkg. Paths no package owns are left out.
 pub fn owners(paths: &[PathBuf]) -> HashMap<PathBuf, String> {
     let mut found = HashMap::new();
-    // (dpkg-query reads its arguments as patterns: a path with one of these would match other files)
-    let plain = |p: &&PathBuf| p.is_absolute() && !p.to_string_lossy().contains(['*', '?', '[', '\\']);
-    let paths: Vec<&PathBuf> = paths.iter().filter(plain).collect();
+    let paths: Vec<&PathBuf> = paths.iter().filter(|p| plain(p)).collect();
     for chunk in paths.chunks(500) {
         let Ok(out) = Command::new("dpkg-query").env("LC_ALL", "C").arg("-S").arg("--").args(chunk).output() else { continue };
         for line in String::from_utf8_lossy(&out.stdout).lines() {
@@ -195,21 +270,24 @@ pub fn mtime(path: &Path) -> Option<u64> {
     Some(modified.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs())
 }
 
+/// The installer's record of the packages Zorin OS came with.
+pub fn first_installation() -> Option<String> {
+    let out = Command::new("zcat").arg("/var/log/installer/initial-status.gz").output().ok().filter(|o| o.status.success())?;
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// Packages the user added themselves that put a program on the `PATH`: marked manual and not part of the first installation.
-pub fn user_commands(db: &Database, dpkg: &Path) -> Vec<String> {
-    let run = |cmd: &str, args: &[&str]| Command::new(cmd).args(args).output().ok().filter(|o| o.status.success());
-    let Some(manual) = run("apt-mark", &["showmanual"]) else { return Vec::new() };
+pub fn user_commands(db: &Database, dpkg: &Path, initial: Option<&str>) -> Vec<String> {
+    let Some(manual) = db.manual(dpkg) else { return Vec::new() };
     // Without the installer's record there is no telling the user's packages from Zorin's own.
-    let Some(initial) = run("zcat", &["/var/log/installer/initial-status.gz"]) else { return Vec::new() };
-    let initial = String::from_utf8_lossy(&initial.stdout);
+    let Some(initial) = initial else { return Vec::new() };
     let initial: HashSet<&str> = initial.lines().filter_map(|l| l.strip_prefix("Package: ")).collect();
     let has_program = |name: &str| {
         let folders = ["/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/", "/usr/local/bin/"];
         files(dpkg, name).iter().any(|path| folders.iter().any(|d| path.starts_with(d)))
     };
-    let manual = String::from_utf8_lossy(&manual.stdout);
-    let names = manual.lines().map(|l| l.split(':').next().unwrap_or(l));
-    names
+    manual
+        .into_iter()
         .filter(|n| !initial.contains(n) && !n.starts_with("linux-"))
         .filter(|n| db.packages.get(*n).is_some_and(|p| !matches!(p.section.as_str(), "libs" | "libdevel" | "oldlibs" | "metapackages")))
         .filter(|n| has_program(n))
@@ -320,6 +398,84 @@ mod tests {
         assert_eq!(names(db.removal_closure("xterm")), ["xterm"]);
         assert!(!db.packages.contains_key("old"));
         assert_eq!(db.packages["app"].size, 10 * 1024);
+    }
+
+    #[test]
+    fn owners_and_manual_packages_come_from_the_files() {
+        let status = "Package: dpkg\nStatus: install ok installed\nArchitecture: amd64\n\n\
+            Package: b\nStatus: install ok installed\nArchitecture: all\n\n\
+            Package: lib\nStatus: install ok installed\nArchitecture: amd64\n\n\
+            Package: lib\nStatus: install ok installed\nArchitecture: i386\n\n\
+            Package: both\nStatus: install ok installed\nArchitecture: amd64\n\n\
+            Package: both\nStatus: install ok installed\nArchitecture: i386\n\n\
+            Package: old\nStatus: deinstall ok config-files\nArchitecture: amd64\n";
+        let db = Database::parse(status);
+        let at = std::env::temp_dir().join(format!("app-terminator-lists-{}", std::process::id()));
+        let dpkg = at.join("dpkg");
+        std::fs::create_dir_all(dpkg.join("info")).unwrap();
+        std::fs::create_dir_all(at.join("apt")).unwrap();
+        for (file, text) in
+            [("b.list", "/.\n/opt/b\n/opt/b[1]\n"), ("lib:i386.list", "/usr/lib/x\n/opt/bb"), ("old.list", "/etc/old\n"), ("b.md5sums", "/etc/no\n")]
+        {
+            std::fs::write(dpkg.join("info").join(file), text).unwrap();
+        }
+        let paths = ["/opt/b", "/opt/bb", "/opt", "/etc/old", "/etc/no", "/opt/b[1]", "opt/b"].map(PathBuf::from);
+        let mut found: Vec<_> = db.read_owners(&dpkg, &paths).unwrap().into_iter().collect();
+        found.sort();
+        assert_eq!(found, [("/opt/b".into(), "b".to_owned()), ("/opt/bb".into(), "lib".to_owned())]);
+        assert!(db.read_owners(&at, &paths).is_none());
+        // The same file in two packages is that of the one that diverted it, whichever comes first.
+        for (by, file) in [("lib", "b.list"), ("b", "lib.list")] {
+            std::fs::write(dpkg.join("info").join(file), "/opt/b\n/opt/bb\n").unwrap();
+            std::fs::write(dpkg.join("info/lib:i386.list"), "/opt/b\n/opt/bb\n").unwrap();
+            std::fs::write(dpkg.join("diversions"), format!("/opt/b\n/opt/b.real\n{by}\n/opt/bb\n/opt/bb.real\n:\n")).unwrap();
+            let found = db.read_owners(&dpkg, &paths).unwrap();
+            assert_eq!((found[&paths[0]].as_str(), found[&paths[1]].as_str()), (by, "b"));
+        }
+
+        let auto = |name: &str, architecture: &str, value: &str| format!("Package: {name}\nArchitecture: {architecture}\nAuto-Installed: {value}\n");
+        let states = [auto("b", "amd64", "1"), auto("lib", "amd64", "1"), auto("lib", "i386", "1"), auto("both", "i386", "1"), auto("dpkg", "amd64", "0")];
+        std::fs::write(at.join("apt/extended_states"), states.join("\n")).unwrap();
+        let mut manual: Vec<_> = db.manual(&dpkg).unwrap().into_iter().collect();
+        manual.sort();
+        assert_eq!(manual, ["both", "dpkg"]);
+        std::fs::remove_dir_all(&at).unwrap();
+    }
+
+    /// Reading the files has to give what dpkg and apt themselves say. Compared on the computer the tests run on.
+    #[test]
+    fn the_files_say_what_the_commands_say() {
+        let dpkg = Path::new("/var/lib/dpkg");
+        let Some(db) = Database::load(dpkg).ok().filter(|db| !db.packages.is_empty()) else { return };
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for folder in ["/usr/bin", "/usr/sbin", "/usr/share/applications", "/bin", "/opt", "/usr/local/bin"] {
+            paths.extend(std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| plain(p)));
+        }
+        let found = db.read_owners(dpkg, &paths).unwrap();
+        for chunk in paths.chunks(500) {
+            let out = Command::new("dpkg-query").env("LC_ALL", "C").args(["-S", "--"]).args(chunk).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            // Several packages may share a folder, and one that is no longer installed may still be listed.
+            let asked: HashMap<PathBuf, BTreeSet<&str>> = text
+                .lines()
+                .filter(|l| !l.starts_with("diversion "))
+                .filter_map(|l| l.split_once(": /"))
+                .map(|(names, path)| (Path::new("/").join(path), names.split(", ").map(|n| n.split(':').next().unwrap_or(n)).collect::<BTreeSet<_>>()))
+                .map(|(path, names)| (path, names.into_iter().filter(|n| db.packages.contains_key(*n)).collect::<BTreeSet<_>>()))
+                .filter(|(_, names)| !names.is_empty())
+                .collect();
+            for path in chunk {
+                match (found.get(path), asked.get(path)) {
+                    (Some(ours), Some(theirs)) => assert!(theirs.contains(ours.as_str()), "{path:?}: {ours} is not among {theirs:?}"),
+                    (ours, theirs) => assert!(ours.is_none() && theirs.is_none(), "{path:?}: {ours:?}, dpkg says {theirs:?}"),
+                }
+            }
+        }
+
+        let Some(out) = Command::new("apt-mark").arg("showmanual").output().ok().filter(|o| o.status.success()) else { return };
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let asked: BTreeSet<&str> = text.lines().map(|l| l.split(':').next().unwrap_or(l)).filter(|n| db.packages.contains_key(*n)).collect();
+        assert_eq!(db.manual(dpkg).unwrap().into_iter().collect::<BTreeSet<_>>(), asked);
     }
 
     #[test]

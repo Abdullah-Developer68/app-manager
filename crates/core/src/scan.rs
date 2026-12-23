@@ -18,17 +18,18 @@ const RUNNERS: &[&str] =
     &["sh", "bash", "dash", "python", "python3", "perl", "node", "java", "gjs", "wine", "electron", "xdg-open", "gtk-launch", "gio", "pkexec", "sudo"];
 
 pub fn scan(env: &Env) -> Vec<App> {
-    let theme = setting("org.gnome.desktop.interface", "icon-theme").unwrap_or_default();
-    // Everything slow happens at once: three programs to wait for and one file to read.
-    let (flatpaks, snaps, images, db, icons) = std::thread::scope(|s| {
+    // Everything slow happens at once: programs to wait for, and folders and one long file to read.
+    let (flatpaks, snaps, images, db, icons, (shown, shadowed), initial) = std::thread::scope(|s| {
         let flatpaks = s.spawn(flatpak::list);
         let snaps = s.spawn(snap::list);
         let images = s.spawn(|| appimage::find(env));
-        let icons = s.spawn(|| Icons::new(env, &theme));
+        let icons = s.spawn(|| Icons::new(env, &setting("org.gnome.desktop.interface", "icon-theme").unwrap_or_default()));
+        let launchers = s.spawn(|| desktop::collect(env));
+        let initial = s.spawn(deb::first_installation);
         let db = deb::Database::load(&env.dpkg).unwrap_or_default();
-        (flatpaks.join().unwrap_or_default(), snaps.join().unwrap_or_default(), images.join().unwrap_or_default(), db, icons.join().unwrap())
+        let (flatpaks, snaps, images) = (flatpaks.join().unwrap_or_default(), snaps.join().unwrap_or_default(), images.join().unwrap_or_default());
+        (flatpaks, snaps, images, db, icons.join().unwrap(), launchers.join().unwrap(), initial.join().unwrap_or_default())
     });
-    let (shown, shadowed) = desktop::collect(env);
     let mut sorter = Sorter { env, db: &db, apps: BTreeMap::new(), named: HashMap::new(), owners: HashMap::new() };
     for app in flatpaks.into_iter().chain(snaps) {
         sorter.apps.insert(app.key.clone(), app);
@@ -40,7 +41,7 @@ pub fn scan(env: &Env) -> Vec<App> {
     for image in images {
         sorter.place_image(&image);
     }
-    for package in deb::user_commands(&db, &env.dpkg) {
+    for package in deb::user_commands(&db, &env.dpkg, initial.as_deref()) {
         let key = format!("deb:{package}");
         if !sorter.apps.contains_key(&key) {
             let mut app = sorter.debian(&package);
@@ -94,6 +95,16 @@ pub fn scan(env: &Env) -> Vec<App> {
     apps
 }
 
+/// All settings of a GNOME schema, without the quotes: as quick as asking for one.
+pub fn settings(schema: &str) -> HashMap<String, String> {
+    let out = std::process::Command::new("gsettings").args(["list-recursively", schema]).output().map(|o| o.stdout).unwrap_or_default();
+    let read = |line: &str| {
+        let (key, value) = line.strip_prefix(schema)?.trim_start().split_once(' ')?;
+        Some((key.to_owned(), value.trim().trim_matches('\'').to_owned()))
+    };
+    String::from_utf8_lossy(&out).lines().filter_map(read).collect()
+}
+
 /// A GNOME setting, without the quotes.
 pub fn setting(schema: &str, key: &str) -> Option<String> {
     let out = std::process::Command::new("gsettings").args(["get", schema, key]).output().ok().filter(|o| o.status.success())?;
@@ -126,7 +137,7 @@ impl Sorter<'_> {
         ask.retain(|p| !p.starts_with(&self.env.home));
         ask.sort();
         ask.dedup();
-        self.owners = deb::owners(&ask);
+        self.owners = self.db.owners(&self.env.dpkg, &ask);
     }
 
     fn owner(&self, path: &Path) -> Option<&String> {
