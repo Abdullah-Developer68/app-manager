@@ -1,0 +1,18 @@
+[package]
+name = "app-terminator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Lists every installed application and removes the one you choose, with or without its data."
+
+[dependencies]
+app-terminator-core = { path = "../core" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+async-channel = "2"
+unicode-segmentation = "1"

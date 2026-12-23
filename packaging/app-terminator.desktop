@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=App Terminator
+GenericName=App Remover
+Comment=See every installed app and delete the ones you do not want
+Exec=app-terminator
+Icon=app-terminator
+Terminal=false
+Categories=System;PackageManager;
+Keywords=uninstall;remove;delete;apps;programs;packages;deb;flatpak;snap;appimage;
+StartupNotify=true
+StartupWMClass=app-terminator

@@ -1,0 +1,5 @@
+# The version GPUI 0.3 is built with. Older ones lack a library feature it uses.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

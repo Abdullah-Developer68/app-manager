@@ -1,0 +1,355 @@
+//! Debian packages: read straight from dpkg's own files, so a full listing takes milliseconds.
+
+use anyhow::{Context as _, Result, bail};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+#[derive(Clone, Debug, Default)]
+pub struct Package {
+    pub name: String,
+    pub version: String,
+    pub summary: String,
+    pub section: String,
+    pub priority: String,
+    pub essential: bool,
+    /// In bytes.
+    pub size: u64,
+    /// It has settings files in `/etc`, which only a purge deletes.
+    conffiles: bool,
+    provides: Vec<String>,
+    /// Each entry is a list of alternatives, one of which has to stay installed.
+    depends: Vec<Vec<String>>,
+}
+
+#[derive(Default)]
+pub struct Database {
+    pub packages: HashMap<String, Package>,
+    /// Package or virtual name to the packages that satisfy it.
+    providers: HashMap<String, Vec<String>>,
+    /// Name to the packages whose dependencies mention it.
+    wanted_by: HashMap<String, Vec<String>>,
+}
+
+/// Packages the desktop is made of. Losing one leaves Zorin OS unable to start, connect, update or be configured.
+const SYSTEM: &[&str] = &[
+    "zorin-os-desktop",
+    "zorin-os-minimal",
+    "zorin-os-standard",
+    "zorin-appearance",
+    "zorin-os-upgrader",
+    "ubuntu-desktop",
+    "ubuntu-desktop-minimal",
+    "ubuntu-minimal",
+    "ubuntu-standard",
+    "gnome-shell",
+    "gnome-session-bin",
+    "gnome-session",
+    "gdm3",
+    "mutter",
+    "gnome-control-center",
+    "gnome-settings-daemon",
+    "nautilus",
+    "xdg-desktop-portal",
+    "xdg-desktop-portal-gnome",
+    "network-manager",
+    "systemd",
+    "systemd-sysv",
+    "dbus",
+    "polkitd",
+    "pkexec",
+    "apt",
+    "dpkg",
+    "sudo",
+    "snapd",
+    "flatpak",
+    "xwayland",
+    "xorg",
+    "xserver-xorg-core",
+    "pipewire",
+    "wireplumber",
+    "grub-efi-amd64-signed",
+    "grub-pc",
+    "shim-signed",
+    "linux-generic",
+    "linux-image-generic",
+    "app-terminator",
+];
+
+/// Why a removal that takes `package` along must not happen, if it must not.
+fn system_reason(package: &str, p: Option<&Package>) -> bool {
+    SYSTEM.contains(&package) || package.starts_with("linux-image-") || p.is_some_and(|p| p.essential || p.priority == "required" || p.priority == "important")
+}
+
+fn parse_relations(value: &str) -> Vec<Vec<String>> {
+    let name = |alt: &str| alt.trim().split([' ', '(', ':', '[']).next().unwrap_or("").to_owned();
+    value.split(',').map(|group| group.split('|').map(name).filter(|n| !n.is_empty()).collect::<Vec<_>>()).filter(|g| !g.is_empty()).collect()
+}
+
+impl Database {
+    pub fn load(dpkg: &Path) -> Result<Self> {
+        let text = std::fs::read(dpkg.join("status")).context("reading dpkg's list of packages")?;
+        Ok(Self::parse(&String::from_utf8_lossy(&text)))
+    }
+
+    pub fn parse(text: &str) -> Self {
+        let mut db = Self::default();
+        for block in text.split("\n\n") {
+            let mut p = Package::default();
+            let mut installed = false;
+            for line in block.lines().filter(|l| !l.starts_with([' ', '\t'])) {
+                let Some((key, value)) = line.split_once(':') else { continue };
+                let value = value.trim();
+                match key {
+                    "Package" => p.name = value.into(),
+                    "Status" => installed = value.ends_with(" installed"),
+                    "Version" => p.version = value.into(),
+                    "Section" => p.section = value.rsplit('/').next().unwrap_or(value).into(),
+                    "Priority" => p.priority = value.into(),
+                    "Essential" | "Protected" => p.essential |= value == "yes",
+                    "Installed-Size" => p.size = value.parse::<u64>().unwrap_or(0) * 1024,
+                    "Description" => p.summary = value.into(),
+                    "Conffiles" => p.conffiles = true,
+                    "Provides" => p.provides = parse_relations(value).into_iter().flatten().collect(),
+                    "Depends" | "Pre-Depends" => p.depends.extend(parse_relations(value)),
+                    _ => {}
+                }
+            }
+            // (the first of two architectures wins: applications are not installed twice)
+            if installed && !p.name.is_empty() && !db.packages.contains_key(&p.name) {
+                for name in p.provides.iter().chain([&p.name]) {
+                    db.providers.entry(name.clone()).or_default().push(p.name.clone());
+                }
+                for name in p.depends.iter().flatten() {
+                    db.wanted_by.entry(name.clone()).or_default().push(p.name.clone());
+                }
+                db.packages.insert(p.name.clone(), p);
+            }
+        }
+        db
+    }
+
+    /// What cannot stay when `package` goes, itself included: a quick look at dpkg's own list, for marking the packages the desktop
+    /// needs. A dependency with alternatives is left out, because apt may install another one instead; [`simulate`] has the last word.
+    pub fn removal_closure(&self, package: &str) -> BTreeSet<String> {
+        let mut gone = BTreeSet::from([package.to_owned()]);
+        let mut queue = vec![package.to_owned()];
+        while let Some(next) = queue.pop() {
+            let Some(p) = self.packages.get(&next) else { continue };
+            let candidates: HashSet<&String> = p.provides.iter().chain([&p.name]).filter_map(|n| self.wanted_by.get(n)).flatten().collect();
+            for name in candidates {
+                let Some(q) = self.packages.get(name).filter(|_| !gone.contains(name)) else { continue };
+                let kept = |alt: &String| self.providers.get(alt).is_some_and(|by| by.iter().any(|x| !gone.contains(x)));
+                // A dependency that was not satisfied to begin with says nothing about this removal.
+                let had = |alt: &String| self.providers.contains_key(alt);
+                if q.depends.iter().any(|group| group.len() == 1 && group.iter().any(had) && !group.iter().any(kept)) {
+                    gone.insert(name.clone());
+                    queue.push(name.clone());
+                }
+            }
+        }
+        gone
+    }
+
+    /// Why removing the packages in `going` must be refused, if it must.
+    pub fn refusal<'a>(&self, package: &str, going: impl IntoIterator<Item = &'a String>) -> Option<String> {
+        let hits: Vec<&str> = going.into_iter().map(String::as_str).filter(|n| system_reason(n, self.packages.get(*n))).collect();
+        if hits.is_empty() {
+            None
+        } else if hits.contains(&package) {
+            Some("Part of the system. Zorin OS needs it to work.".into())
+        } else {
+            Some(format!("Removing it would also remove {}, which Zorin OS needs.", hits.join(", ")))
+        }
+    }
+}
+
+/// Which package owns each of `paths`. Paths no package owns are left out.
+pub fn owners(paths: &[PathBuf]) -> HashMap<PathBuf, String> {
+    let mut found = HashMap::new();
+    // (dpkg-query reads its arguments as patterns: a path with one of these would match other files)
+    let plain = |p: &&PathBuf| p.is_absolute() && !p.to_string_lossy().contains(['*', '?', '[', '\\']);
+    let paths: Vec<&PathBuf> = paths.iter().filter(plain).collect();
+    for chunk in paths.chunks(500) {
+        let Ok(out) = Command::new("dpkg-query").env("LC_ALL", "C").arg("-S").arg("--").args(chunk).output() else { continue };
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some((package, path)) = line.split_once(": /").filter(|(p, _)| !p.starts_with("diversion ")) {
+                let first = package.split([',', ':']).next().unwrap_or(package).trim();
+                found.insert(PathBuf::from(format!("/{path}")), first.to_owned());
+            }
+        }
+    }
+    found
+}
+
+/// When `package` was installed or last updated.
+pub fn changed(dpkg: &Path, package: &str) -> Option<u64> {
+    let info = dpkg.join("info");
+    [format!("{package}.list"), format!("{package}:amd64.list")].iter().find_map(|f| mtime(&info.join(f)))
+}
+
+pub fn mtime(path: &Path) -> Option<u64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    Some(modified.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs())
+}
+
+/// Packages the user added themselves that put a program on the `PATH`: marked manual and not part of the first installation.
+pub fn user_commands(db: &Database, dpkg: &Path) -> Vec<String> {
+    let run = |cmd: &str, args: &[&str]| Command::new(cmd).args(args).output().ok().filter(|o| o.status.success());
+    let Some(manual) = run("apt-mark", &["showmanual"]) else { return Vec::new() };
+    // Without the installer's record there is no telling the user's packages from Zorin's own.
+    let Some(initial) = run("zcat", &["/var/log/installer/initial-status.gz"]) else { return Vec::new() };
+    let initial = String::from_utf8_lossy(&initial.stdout);
+    let initial: HashSet<&str> = initial.lines().filter_map(|l| l.strip_prefix("Package: ")).collect();
+    let has_program = |name: &str| {
+        let folders = ["/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/", "/usr/local/bin/"];
+        files(dpkg, name).iter().any(|path| folders.iter().any(|d| path.starts_with(d)))
+    };
+    let manual = String::from_utf8_lossy(&manual.stdout);
+    let names = manual.lines().map(|l| l.split(':').next().unwrap_or(l));
+    names
+        .filter(|n| !initial.contains(n) && !n.starts_with("linux-"))
+        .filter(|n| db.packages.get(*n).is_some_and(|p| !matches!(p.section.as_str(), "libs" | "libdevel" | "oldlibs" | "metapackages")))
+        .filter(|n| has_program(n))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A name dpkg would accept, so nothing else can reach a root command line.
+pub fn valid_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    name.len() > 1
+        && bytes.next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+-.".contains(&b))
+}
+
+/// What apt itself says it would do. The user confirms this, and the root helper checks it again.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Simulation {
+    pub remove: BTreeSet<String>,
+    /// Replacements apt would bring in: without GNOME Terminal, something else has to provide a terminal.
+    pub install: BTreeSet<String>,
+}
+
+pub fn simulate(package: &str, purge: bool) -> Result<Simulation> {
+    if !valid_name(package) {
+        bail!("“{package}” is not a package name");
+    }
+    let out = Command::new("apt-get")
+        .env("LC_ALL", "C")
+        .args(["-s", "-o", "Debug::NoLocking=1", if purge { "purge" } else { "remove" }, "--", package])
+        .output()
+        .context("running apt-get")?;
+    if !out.status.success() {
+        bail!("apt could not work out this removal: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let going = parse_simulation(&String::from_utf8_lossy(&out.stdout));
+    if !going.remove.contains(package) {
+        bail!("apt does not have “{package}” installed");
+    }
+    Ok(going)
+}
+
+fn parse_simulation(text: &str) -> Simulation {
+    let mut out = Simulation::default();
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        let (Some(verb), Some(name)) = (words.next(), words.next()) else { continue };
+        let name = name.split(':').next().unwrap_or(name).to_owned();
+        match verb {
+            "Remv" | "Purg" => out.remove.insert(name),
+            "Inst" => out.install.insert(name),
+            _ => false,
+        };
+    }
+    out
+}
+
+impl Database {
+    /// Whether purging `package` deletes more than removing it: settings in `/etc`, or whatever its own clean-up script takes along.
+    pub fn purge_takes_more(&self, dpkg: &Path, package: &str) -> bool {
+        let script = || {
+            let names = [format!("{package}.postrm"), format!("{package}:amd64.postrm")];
+            names.iter().any(|f| std::fs::read(dpkg.join("info").join(f)).is_ok_and(|s| String::from_utf8_lossy(&s).contains("purge")))
+        };
+        self.packages.get(package).is_some_and(|p| p.conffiles) || script()
+    }
+}
+
+/// Everything a package put on disk.
+pub fn files(dpkg: &Path, package: &str) -> Vec<String> {
+    let info = dpkg.join("info");
+    let list = [format!("{package}.list"), format!("{package}:amd64.list")].iter().find_map(|f| std::fs::read_to_string(info.join(f)).ok());
+    list.unwrap_or_default().lines().map(str::to_owned).collect()
+}
+
+/// Bytes taken by the files of a package that does not say how large it is.
+pub fn measure(dpkg: &Path, package: &str) -> u64 {
+    let size = |path: String| std::fs::symlink_metadata(path).ok().filter(|m| !m.is_dir()).map_or(0, |m| m.len());
+    files(dpkg, package).into_iter().map(size).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STATUS: &str = "Package: app\nStatus: install ok installed\nInstalled-Size: 10\nDepends: lib (>= 1), mta, term | xterm\nDescription: An app\n more\n\n\
+        Package: lib\nStatus: install ok installed\nPriority: optional\n\n\
+        Package: postfix\nStatus: install ok installed\nProvides: mta\n\n\
+        Package: exim\nStatus: install ok installed\nProvides: mta (= 1)\n\n\
+        Package: xterm\nStatus: install ok installed\n\n\
+        Package: plugin\nStatus: install ok installed\nPre-Depends: app\n\n\
+        Package: gnome-shell\nStatus: install ok installed\nDepends: shell-lib\n\n\
+        Package: shell-lib\nStatus: install ok installed\n\n\
+        Package: old\nStatus: deinstall ok config-files\nDepends: lib\n";
+
+    fn names(set: BTreeSet<String>) -> Vec<String> {
+        set.into_iter().collect()
+    }
+
+    #[test]
+    fn closure_follows_dependencies_and_alternatives() {
+        let db = Database::parse(STATUS);
+        assert_eq!(names(db.removal_closure("lib")), ["app", "lib", "plugin"]);
+        assert_eq!(names(db.removal_closure("app")), ["app", "plugin"]);
+        // exim still provides an mta, so app can stay
+        assert_eq!(names(db.removal_closure("postfix")), ["postfix"]);
+        // apt could install a `term` in its place
+        assert_eq!(names(db.removal_closure("xterm")), ["xterm"]);
+        assert!(!db.packages.contains_key("old"));
+        assert_eq!(db.packages["app"].size, 10 * 1024);
+    }
+
+    #[test]
+    fn only_packages_with_settings_or_a_cleanup_script_are_said_to_purge_more() {
+        let db = Database::parse("Package: a\nStatus: install ok installed\nConffiles:\n /etc/a 12ab\n\nPackage: b\nStatus: install ok installed\n");
+        let dpkg = std::env::temp_dir().join(format!("app-terminator-dpkg-{}", std::process::id()));
+        std::fs::create_dir_all(dpkg.join("info")).unwrap();
+        assert!(db.purge_takes_more(&dpkg, "a") && !db.purge_takes_more(&dpkg, "b"));
+        std::fs::write(dpkg.join("info/b.postrm"), "[ \"$1\" = purge ] && rm -r /var/lib/b\n").unwrap();
+        assert!(db.purge_takes_more(&dpkg, "b"));
+        std::fs::remove_dir_all(&dpkg).unwrap();
+    }
+
+    #[test]
+    fn system_packages_are_refused_directly_and_through_others() {
+        let db = Database::parse(STATUS);
+        let check = |p: &str| db.refusal(p, &db.removal_closure(p));
+        assert!(check("gnome-shell").unwrap().starts_with("Part of the system"));
+        assert!(check("shell-lib").unwrap().contains("gnome-shell"));
+        assert_eq!(check("app"), None);
+    }
+
+    #[test]
+    fn simulation_lines_and_names() {
+        let text = "Reading...\nRemv zorin-os-desktop [18]\nPurg yelp:amd64 [42] []\nInst xterm (390 Ubuntu [amd64])\nConf xterm (390)\n";
+        let found = parse_simulation(text);
+        assert_eq!((names(found.remove), names(found.install)), (vec!["yelp".into(), "zorin-os-desktop".into()], vec!["xterm".into()]));
+        assert!(valid_name("g++-13") && valid_name("libfoo2.0"));
+        for bad in ["", "-y", "a b", "a;b", "../x", "Foo", "a/b", "a="] {
+            assert!(!valid_name(bad), "{bad}");
+        }
+    }
+}
