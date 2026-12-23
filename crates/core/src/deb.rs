@@ -164,10 +164,17 @@ impl Database {
             let text = std::fs::read(list).ok()?;
             Some(text.split(|b| *b == b'\n').filter_map(|line| wanted.get(line).copied()).collect::<Vec<_>>())
         });
+        // Two packages may list one file when the second has put its own in the place of the first one's. It is the second one's then.
+        let diversions = std::fs::read_to_string(dpkg.join("diversions")).unwrap_or_default();
+        let diversions: Vec<&str> = diversions.lines().collect();
+        let diverted: HashMap<&[u8], &str> = diversions.as_chunks().0.iter().map(|[from, _, package]| (from.as_bytes(), *package)).collect();
         let mut owners = HashMap::new();
         for ((name, _), paths) in lists.iter().zip(found) {
             for path in paths? {
-                owners.entry(PathBuf::from(OsStr::from_bytes(path))).or_insert_with(|| name.clone());
+                let owner = owners.entry(PathBuf::from(OsStr::from_bytes(path))).or_insert_with(|| name.clone());
+                if diverted.get(path) == Some(&name.as_str()) {
+                    owner.clone_from(name);
+                }
             }
         }
         Some(owners)
@@ -417,6 +424,14 @@ mod tests {
         found.sort();
         assert_eq!(found, [("/opt/b".into(), "b".to_owned()), ("/opt/bb".into(), "lib".to_owned())]);
         assert!(db.read_owners(&at, &paths).is_none());
+        // The same file in two packages is that of the one that diverted it, whichever comes first.
+        for (by, file) in [("lib", "b.list"), ("b", "lib.list")] {
+            std::fs::write(dpkg.join("info").join(file), "/opt/b\n/opt/bb\n").unwrap();
+            std::fs::write(dpkg.join("info/lib:i386.list"), "/opt/b\n/opt/bb\n").unwrap();
+            std::fs::write(dpkg.join("diversions"), format!("/opt/b\n/opt/b.real\n{by}\n/opt/bb\n/opt/bb.real\n:\n")).unwrap();
+            let found = db.read_owners(&dpkg, &paths).unwrap();
+            assert_eq!((found[&paths[0]].as_str(), found[&paths[1]].as_str()), (by, "b"));
+        }
 
         let auto = |name: &str, architecture: &str, value: &str| format!("Package: {name}\nArchitecture: {architecture}\nAuto-Installed: {value}\n");
         let states = [auto("b", "amd64", "1"), auto("lib", "amd64", "1"), auto("lib", "i386", "1"), auto("both", "i386", "1"), auto("dpkg", "amd64", "0")];
@@ -434,12 +449,28 @@ mod tests {
         let Some(db) = Database::load(dpkg).ok().filter(|db| !db.packages.is_empty()) else { return };
         let mut paths: Vec<PathBuf> = Vec::new();
         for folder in ["/usr/bin", "/usr/sbin", "/usr/share/applications", "/bin", "/opt", "/usr/local/bin"] {
-            paths.extend(std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()));
+            paths.extend(std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| plain(p)));
         }
-        let mut asked = owners(&paths);
-        // (a package that is no longer installed may still own a settings file)
-        asked.retain(|_, package| db.packages.contains_key(package));
-        assert_eq!(db.read_owners(dpkg, &paths).unwrap(), asked);
+        let found = db.read_owners(dpkg, &paths).unwrap();
+        for chunk in paths.chunks(500) {
+            let out = Command::new("dpkg-query").env("LC_ALL", "C").args(["-S", "--"]).args(chunk).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            // Several packages may share a folder, and one that is no longer installed may still be listed.
+            let asked: HashMap<PathBuf, BTreeSet<&str>> = text
+                .lines()
+                .filter(|l| !l.starts_with("diversion "))
+                .filter_map(|l| l.split_once(": /"))
+                .map(|(names, path)| (Path::new("/").join(path), names.split(", ").map(|n| n.split(':').next().unwrap_or(n)).collect::<BTreeSet<_>>()))
+                .map(|(path, names)| (path, names.into_iter().filter(|n| db.packages.contains_key(*n)).collect::<BTreeSet<_>>()))
+                .filter(|(_, names)| !names.is_empty())
+                .collect();
+            for path in chunk {
+                match (found.get(path), asked.get(path)) {
+                    (Some(ours), Some(theirs)) => assert!(theirs.contains(ours.as_str()), "{path:?}: {ours} is not among {theirs:?}"),
+                    (ours, theirs) => assert!(ours.is_none() && theirs.is_none(), "{path:?}: {ours:?}, dpkg says {theirs:?}"),
+                }
+            }
+        }
 
         let Some(out) = Command::new("apt-mark").arg("showmanual").output().ok().filter(|o| o.status.success()) else { return };
         let text = String::from_utf8_lossy(&out.stdout).into_owned();

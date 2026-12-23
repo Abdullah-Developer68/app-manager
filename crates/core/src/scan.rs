@@ -95,6 +95,16 @@ pub fn scan(env: &Env) -> Vec<App> {
     apps
 }
 
+/// All settings of a GNOME schema, without the quotes: as quick as asking for one.
+pub fn settings(schema: &str) -> HashMap<String, String> {
+    let out = std::process::Command::new("gsettings").args(["list-recursively", schema]).output().map(|o| o.stdout).unwrap_or_default();
+    let read = |line: &str| {
+        let (key, value) = line.strip_prefix(schema)?.trim_start().split_once(' ')?;
+        Some((key.to_owned(), value.trim().trim_matches('\'').to_owned()))
+    };
+    String::from_utf8_lossy(&out).lines().filter_map(read).collect()
+}
+
 /// A GNOME setting, without the quotes.
 pub fn setting(schema: &str, key: &str) -> Option<String> {
     let out = std::process::Command::new("gsettings").args(["get", schema, key]).output().ok().filter(|o| o.status.success())?;

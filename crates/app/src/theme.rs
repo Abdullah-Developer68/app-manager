@@ -1,6 +1,6 @@
 //! Colours and measures. `docs/DESIGN.md` says what each is for.
 
-use app_terminator_core::scan::setting;
+use app_terminator_core::scan::settings;
 use gpui::{Hsla, Pixels, SharedString, px, rgb};
 use serde::{Deserialize, Serialize};
 
@@ -81,15 +81,18 @@ pub struct Desktop {
 
 impl Desktop {
     pub fn read() -> Self {
-        let font = setting("org.gnome.desktop.interface", "font-name").unwrap_or_default();
+        let settings = settings("org.gnome.desktop.interface");
+        let get = |key: &str| settings.get(key).map_or("", String::as_str);
+        let font = get("font-name");
         // `Inter Medium 10`: the size and the weight are not part of the family.
         let words: Vec<&str> = font.split_whitespace().collect();
         let end =
             words.iter().position(|w| w.parse::<f32>().is_ok() || matches!(*w, "Regular" | "Medium" | "Semi-Bold" | "Bold" | "Light")).unwrap_or(words.len());
         let font = words[..end].join(" ");
-        let theme = setting("org.gnome.desktop.interface", "gtk-theme").unwrap_or_default();
-        let dark = setting("org.gnome.desktop.interface", "color-scheme").as_deref() == Some("prefer-dark");
-        Self { font: if font.is_empty() { "Inter".into() } else { font.into() }, dark, accent: accent_of(&theme) }
+        // Other desktops may leave this one behind, and say something else to the window.
+        let gnome = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.split(':').any(|d| d == "GNOME"));
+        let dark = gnome && get("color-scheme") == "prefer-dark";
+        Self { font: if font.is_empty() { "Inter".into() } else { font.into() }, dark, accent: accent_of(get("gtk-theme")) }
     }
 }
 

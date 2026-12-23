@@ -71,15 +71,16 @@ pub struct Terminator {
     pane_task: Option<Task<()>>,
     was_dark: Option<bool>,
     early: Early,
-    /// The desktop has told the window whether it is dark, which it does a moment after the first frame. Until then the window says it is
-    /// light, whatever is true.
-    heard_appearance: bool,
+    /// The desktop has told the window that it is dark, which it does a moment after the first frame. Until then the window says it is
+    /// light, whatever is true, and says so again whenever its frame changes.
+    told_dark: bool,
 }
 
 impl Terminator {
     pub fn new(env: Env, prefs: Prefs, ask_first: Option<String>, mut early: Early, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let desktop = early.desktop.take().and_then(|d| d.recv_blocking().ok()).unwrap_or_else(Desktop::read);
-        let palette = Palette::new(prefs.appearance, prefs.glass, &desktop, desktop.dark);
+        let told_dark = is_dark(window.appearance());
+        let palette = Palette::new(prefs.appearance, prefs.glass, &desktop, told_dark || desktop.dark);
         let search = cx.new(|cx| TextInput::new("Search apps", palette, cx));
         cx.subscribe(&search, |this, _, _: &Changed, cx| {
             this.on_settings = false;
@@ -87,8 +88,8 @@ impl Terminator {
             this.scroll.scroll_to_item(0, ScrollStrategy::Top);
         })
         .detach();
-        cx.observe_window_appearance(window, |this, _, cx| {
-            this.heard_appearance = true;
+        cx.observe_window_appearance(window, |this, window, cx| {
+            this.told_dark |= is_dark(window.appearance());
             cx.notify();
         })
         .detach();
@@ -122,7 +123,7 @@ impl Terminator {
             pane_task: None,
             was_dark: None,
             early,
-            heard_appearance: false,
+            told_dark,
         };
         this.set_material(window);
         // (a question about an application needs the window to be there, so that waits as if the list was not ready)
@@ -135,7 +136,7 @@ impl Terminator {
     }
 
     fn system_is_dark(&self, window: &Window) -> bool {
-        if self.heard_appearance { matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark) } else { self.desktop.dark }
+        is_dark(window.appearance()) || (self.desktop.dark && !self.told_dark)
     }
 
     fn set_material(&self, window: &Window) {
@@ -204,12 +205,13 @@ impl Terminator {
     fn load_icons(&mut self, cx: &mut Context<Self>) {
         self.pictures.retain(|key, _| self.apps.iter().any(|a| a.key == *key));
         let wanted: Vec<_> = self.apps.iter().filter(|a| !self.pictures.contains_key(&a.key)).filter_map(|a| Some((a.key.clone(), a.icon.clone()?))).collect();
+        // (taken even if there is nothing to draw: they are those of the first list only)
+        let early = self.early.pictures.take();
         if wanted.is_empty() {
             return;
         }
-        let early = self.early.pictures.take();
         if let Some(pictures) = early.as_ref().and_then(|early| early.try_recv().ok()) {
-            self.pictures = pictures;
+            self.pictures.extend(pictures);
             return;
         }
         let svg = cx.svg_renderer();
@@ -458,6 +460,10 @@ pub fn draw_icons(wanted: &[(String, PathBuf)], svg: &SvgRenderer) -> HashMap<St
         let parts: Vec<_> = (0..threads).map(|start| scope.spawn(move || part(start).collect::<Vec<_>>())).collect();
         parts.into_iter().flat_map(|p| p.join().unwrap_or_default()).collect()
     })
+}
+
+fn is_dark(appearance: WindowAppearance) -> bool {
+    matches!(appearance, WindowAppearance::Dark | WindowAppearance::VibrantDark)
 }
 
 fn source_icon(source: Source) -> &'static str {

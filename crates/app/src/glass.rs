@@ -100,8 +100,7 @@ pub fn render(wallpaper: &Wallpaper, width: u32, height: u32, radius: f32, dark:
     // Both in work pixels: about 24 and 6 pixels of an ordinary window. Enough to calm it, not so much that its shapes are lost.
     let deep = sharp.blurred((sharp.width / 46).max(1));
     let shallow = sharp.blurred((sharp.width / 180).max(1));
-    let mut out = RgbaImage::new(width, height);
-    for (x, y, pixel) in out.enumerate_pixels_mut() {
+    let color = |x: u32, y: u32| {
         let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
         let mut color = deep.at(px / w, py / h).map(|c| calm(c, dark));
         let (depth, nx, ny) = edge(px, py, w, h, radius);
@@ -118,8 +117,22 @@ pub fn render(wallpaper: &Wallpaper, width: u32, height: u32, radius: f32, dark:
         let grey = color[0] * 0.3 + color[1] * 0.59 + color[2] * 0.11;
         let noise = grain(x, y);
         let [r, g, b] = color.map(|c| (grey + (c - grey) * 1.25 + noise).clamp(0., 255.) as u8);
-        pixel.0 = [b, g, r, 255]; // (GPUI wants blue first)
-    }
+        [b, g, r, 255] // (GPUI wants blue first)
+    };
+    let mut out = RgbaImage::new(width, height);
+    // Every pixel stands alone, so a few threads take a band of rows each.
+    let row = width as usize * 4;
+    let band = height.div_ceil(6).max(1);
+    std::thread::scope(|s| {
+        for (first, rows) in (0..).step_by(band as usize).zip(out.chunks_mut((row * band as usize).max(1))) {
+            let color = &color;
+            s.spawn(move || {
+                for (y, row) in (first..).zip(rows.chunks_exact_mut(row)) {
+                    (0..).zip(row.as_chunks_mut().0).for_each(|(x, pixel)| *pixel = color(x, y));
+                }
+            });
+        }
+    });
     Arc::new(RenderImage::new(vec![Frame::new(out)]))
 }
 

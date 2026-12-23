@@ -18,6 +18,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Arc,
+    thread::JoinHandle,
     time::{Duration, SystemTime},
 };
 
@@ -61,10 +62,11 @@ struct Face {
 
 /// Puts the installed fonts into `db`, as [`Database::load_system_fonts`] would.
 pub fn load(db: &mut Database) -> WeightAxes {
-    load_from(db, roots, &Env::system().cache.join("app-terminator/fonts.json"))
+    load_from(db, roots, &Env::system().cache.join("app-terminator/fonts.json")).0
 }
 
-fn load_from(db: &mut Database, roots: impl Fn(&mut Database) -> Vec<PathBuf>, saved: &Path) -> WeightAxes {
+/// Also returns the thread that looks after the saved list.
+fn load_from(db: &mut Database, roots: impl Fn(&mut Database) -> Vec<PathBuf>, saved: &Path) -> (WeightAxes, JoinHandle<()>) {
     let roots = roots(db);
     let known = Index::read(saved).filter(|index| index.is_current(&roots));
     let is_new = known.is_none();
@@ -72,7 +74,7 @@ fn load_from(db: &mut Database, roots: impl Fn(&mut Database) -> Vec<PathBuf>, s
     let axes = index.fill(db);
     let saved = saved.to_owned();
     // Neither is worth waiting for.
-    std::thread::spawn(move || {
+    let upkeep = std::thread::spawn(move || {
         if is_new {
             index.save(&saved);
         } else if !index.files_are_current() {
@@ -80,7 +82,7 @@ fn load_from(db: &mut Database, roots: impl Fn(&mut Database) -> Vec<PathBuf>, s
             let _ = fs::remove_file(saved);
         }
     });
-    axes
+    (axes, upkeep)
 }
 
 impl Index {
@@ -418,7 +420,7 @@ mod tests {
         for text in ["", "{", "[]", r#"{"format":1}"#] {
             fs::write(&saved, text).unwrap();
             let mut db = Database::new();
-            load_from(&mut db, |_| vec![root.clone()], &saved);
+            load_from(&mut db, |_| vec![root.clone()], &saved).1.join().unwrap();
             assert!(!db.is_empty());
         }
         fs::remove_dir_all(at).unwrap();
