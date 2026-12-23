@@ -174,11 +174,13 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "app-terminator"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "app-terminator-core",
  "async-channel",
+ "cosmic-text",
+ "fontconfig-parser",
  "gpui",
  "gpui_platform",
  "image",
@@ -189,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "app-terminator-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -198,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "app-terminator-helper"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "app-terminator-core",
 ]
@@ -922,8 +924,6 @@ dependencies = [
 [[package]]
 name = "cosmic-text"
 version = "0.19.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be17b688510d934ce13f48a2beba700e11583e281e0fda99c22bb256a14eda73"
 dependencies = [
  "bitflags",
  "fontdb 0.23.0",

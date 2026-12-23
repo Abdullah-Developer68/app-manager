@@ -2,6 +2,7 @@
 
 use crate::{
     dialog::Dialog,
+    early::{Early, Pane},
     glass::{self, Wallpaper},
     list::{self, Column, Filter, Sort},
     notices::Notice,
@@ -13,7 +14,7 @@ use crate::{
 use app_terminator_core::{App, Source, env::Env, human_size, plan::Plan, remove, remove::Progress, scan};
 use gpui::{
     AnyElement, BoxShadow, Context, CursorStyle, Decorations, Entity, FocusHandle, Focusable as _, FontWeight, HitboxBehavior, MouseButton, Orientation,
-    Pixels, Point, RenderImage, ResizeEdge, Role, ScrollStrategy, SharedString, Size, SvgRenderer, Task, UniformListScrollHandle, Window,
+    Pixels, Point, RenderImage, ResizeEdge, Role, ScrollStrategy, SharedString, Size, SvgRenderer, Task, UniformListScrollHandle, Window, WindowAppearance,
     WindowBackgroundAppearance, WindowButton, WindowButtonLayout, actions, canvas, div, img, prelude::*, px, uniform_list,
 };
 use std::{
@@ -32,6 +33,9 @@ pub struct Job {
 }
 
 type Work = (App, Plan, Option<Vec<PathBuf>>);
+
+/// The size the window opens with.
+pub const WINDOW_SIZE: (u32, u32) = (1120, 740);
 
 /// Icons are drawn at this size: the largest one shown, for a screen at twice the scale.
 const ICON_PIXELS: u32 = 112;
@@ -66,12 +70,16 @@ pub struct Terminator {
     pane_size: (u32, u32),
     pane_task: Option<Task<()>>,
     was_dark: Option<bool>,
+    early: Early,
+    /// The desktop has told the window whether it is dark, which it does a moment after the first frame. Until then the window says it is
+    /// light, whatever is true.
+    heard_appearance: bool,
 }
 
 impl Terminator {
-    pub fn new(env: Env, prefs: Prefs, ask_first: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let desktop = Desktop::read();
-        let palette = Palette::new(prefs.appearance, prefs.glass, &desktop, window.appearance());
+    pub fn new(env: Env, prefs: Prefs, ask_first: Option<String>, mut early: Early, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let desktop = early.desktop.take().and_then(|d| d.recv_blocking().ok()).unwrap_or_else(Desktop::read);
+        let palette = Palette::new(prefs.appearance, prefs.glass, &desktop, desktop.dark);
         let search = cx.new(|cx| TextInput::new("Search apps", palette, cx));
         cx.subscribe(&search, |this, _, _: &Changed, cx| {
             this.on_settings = false;
@@ -79,7 +87,11 @@ impl Terminator {
             this.scroll.scroll_to_item(0, ScrollStrategy::Top);
         })
         .detach();
-        cx.observe_window_appearance(window, |_, _, cx| cx.notify()).detach();
+        cx.observe_window_appearance(window, |this, _, cx| {
+            this.heard_appearance = true;
+            cx.notify();
+        })
+        .detach();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let mut this = Self {
@@ -109,10 +121,21 @@ impl Terminator {
             pane_size: (0, 0),
             pane_task: None,
             was_dark: None,
+            early,
+            heard_appearance: false,
         };
         this.set_material(window);
-        this.rescan(window, cx);
+        // (a question about an application needs the window to be there, so that waits as if the list was not ready)
+        let ready = this.early.apps.as_ref().filter(|_| this.ask_first.is_none()).and_then(|apps| apps.try_recv().ok());
+        match ready {
+            Some(apps) => this.show_apps(apps, cx),
+            None => this.rescan(window, cx),
+        }
         this
+    }
+
+    fn system_is_dark(&self, window: &Window) -> bool {
+        if self.heard_appearance { matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark) } else { self.desktop.dark }
     }
 
     fn set_material(&self, window: &Window) {
@@ -134,17 +157,18 @@ impl Terminator {
             return;
         }
         self.loading = true;
-        let env = self.env.clone();
-        let found = cx.background_spawn(async move { scan::scan(&env) });
+        let (env, early) = (self.env.clone(), self.early.apps.take());
+        let found = cx.background_spawn(async move {
+            match early {
+                Some(early) => early.recv().await.ok(),
+                None => None,
+            }
+            .unwrap_or_else(|| scan::scan(&env))
+        });
         cx.spawn_in(window, async move |this, cx| {
             let apps = found.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                (this.apps, this.loading) = (Arc::new(apps), false);
-                this.load_icons(cx);
-                if this.selected.as_ref().is_some_and(|key| !this.apps.iter().any(|a| a.key == *key)) {
-                    this.selected = None;
-                }
-                this.update_rows(cx);
+                this.show_apps(apps, cx);
                 if let Some(name) = this.ask_first.take() {
                     let wanted = this.apps.iter().find(|a| a.identifier() == name).or_else(|| this.apps.iter().find(|a| a.name.eq_ignore_ascii_case(&name)));
                     match wanted.cloned() {
@@ -162,6 +186,15 @@ impl Terminator {
         cx.notify();
     }
 
+    fn show_apps(&mut self, apps: Vec<App>, cx: &mut Context<Self>) {
+        (self.apps, self.loading, self.early.apps) = (Arc::new(apps), false, None);
+        self.load_icons(cx);
+        if self.selected.as_ref().is_some_and(|key| !self.apps.iter().any(|a| a.key == *key)) {
+            self.selected = None;
+        }
+        self.update_rows(cx);
+    }
+
     /// Nothing is known yet: numbers would all be zero.
     fn first_look(&self) -> bool {
         self.loading && self.apps.is_empty()
@@ -174,8 +207,19 @@ impl Terminator {
         if wanted.is_empty() {
             return;
         }
+        let early = self.early.pictures.take();
+        if let Some(pictures) = early.as_ref().and_then(|early| early.try_recv().ok()) {
+            self.pictures = pictures;
+            return;
+        }
         let svg = cx.svg_renderer();
-        let drawn = cx.background_spawn(async move { draw_icons(&wanted, &svg) });
+        let drawn = cx.background_spawn(async move {
+            match early {
+                Some(early) => early.recv().await.ok(),
+                None => None,
+            }
+            .unwrap_or_else(|| draw_icons(&wanted, &svg))
+        });
         cx.spawn(async move |this, cx| {
             let drawn = drawn.await;
             let _ = this.update(cx, |this, cx| {
@@ -357,12 +401,27 @@ impl Terminator {
             return;
         }
         (self.pane_size, self.was_dark) = (wanted, Some(dark));
+        let fits = move |pane: &Pane| pane.dark == dark && pane.size == wanted;
+        let early = self.early.pane.take();
+        let ready = early.as_ref().and_then(|early| early.try_recv().ok());
+        if let Some(pane) = ready.as_ref().filter(|pane| fits(pane)) {
+            (self.wallpaper, self.pane) = (Some(pane.wallpaper.clone()), Some(pane.image.clone()));
+            return;
+        }
         let loaded = self.wallpaper.clone().filter(|_| !other_wallpaper);
         let settle = if self.pane.is_some() { 90 } else { 0 };
         self.pane_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(settle)).await;
             let made = cx
                 .background_spawn(async move {
+                    let early = match (ready, early) {
+                        (None, Some(early)) => early.recv().await.ok(),
+                        (ready, _) => ready,
+                    };
+                    if let Some(pane) = early.as_ref().filter(|pane| fits(pane)) {
+                        return Some((pane.wallpaper.clone(), pane.image.clone()));
+                    }
+                    let loaded = loaded.or(early.filter(|pane| pane.dark == dark).map(|pane| pane.wallpaper));
                     let wallpaper = loaded.or_else(|| Wallpaper::load(dark).map(Arc::new))?;
                     let pane = glass::render(&wallpaper, wanted.0, wanted.1, WINDOW_RADIUS.into(), dark);
                     Some((wallpaper, pane))
@@ -391,7 +450,7 @@ impl Terminator {
 }
 
 /// The icons of `wanted`, by application. Shared between threads, because some take a while to draw.
-fn draw_icons(wanted: &[(String, PathBuf)], svg: &SvgRenderer) -> HashMap<String, Picture> {
+pub fn draw_icons(wanted: &[(String, PathBuf)], svg: &SvgRenderer) -> HashMap<String, Picture> {
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(6));
     let part =
         |start: usize| wanted.iter().skip(start).step_by(threads).filter_map(|(key, path)| Some((key.clone(), glass::small_icon(path, ICON_PIXELS, svg)?)));
@@ -417,7 +476,7 @@ fn now() -> u64 {
 
 impl Render for Terminator {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = Palette::new(self.prefs.appearance, self.prefs.glass, &self.desktop, window.appearance());
+        let p = Palette::new(self.prefs.appearance, self.prefs.glass, &self.desktop, self.system_is_dark(window));
         self.search.update(cx, |s, _| s.set_palette(p));
         let decorations = window.window_decorations();
         let framed = matches!(decorations, Decorations::Client { .. });

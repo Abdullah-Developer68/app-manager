@@ -3,6 +3,8 @@
 mod app;
 mod assets;
 mod dialog;
+mod early;
+mod fonts;
 mod glass;
 mod list;
 mod notices;
@@ -33,6 +35,10 @@ fn main() {
         }
         name => name.map(str::to_owned),
     };
+    let env = Env::system();
+    let prefs = prefs::Prefs::load(&env);
+    let early = early::Early::begin(&env, &prefs);
+    cosmic_text::set_system_font_loader(fonts::load);
     gpui_platform::application().with_assets(assets::Assets).run(move |cx: &mut App| {
         cx.bind_keys(text_input::bindings());
         cx.bind_keys([
@@ -50,10 +56,8 @@ fn main() {
             KeyBinding::new("ctrl-q", app::Quit, None),
         ]);
         cx.on_action(|_: &app::Quit, cx| cx.quit());
-        let env = Env::system();
-        let prefs = prefs::Prefs::load(&env);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1120.), px(740.)), cx))),
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(app::WINDOW_SIZE.0 as f32), px(app::WINDOW_SIZE.1 as f32)), cx))),
             window_min_size: Some(size(px(720.), px(480.))),
             titlebar: Some(gpui::TitlebarOptions { title: Some("App Terminator".into()), appears_transparent: true, ..Default::default() }),
             // The corners are ours to round, so the window has to be see-through there.
@@ -62,7 +66,7 @@ fn main() {
             app_id: Some("app-terminator".into()),
             ..Default::default()
         };
-        let opened = cx.open_window(options, |window, cx| cx.new(|cx| app::Terminator::new(env, prefs, ask, window, cx)));
+        let opened = cx.open_window(options, |window, cx| cx.new(|cx| app::Terminator::new(env, prefs, ask, early, window, cx)));
         cx.spawn(async move |_| {
             if let Err(error) = opened.await {
                 eprintln!("The window could not be opened: {error:#}");
