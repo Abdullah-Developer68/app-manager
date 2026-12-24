@@ -1,6 +1,6 @@
 //! Which applications are shown, and in what order. No drawing here.
 
-use app_terminator_core::{App, Source, leftovers::normal};
+use app_manager_core::{App, Source, leftovers::normal};
 use std::cmp::Reverse;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,6 +10,8 @@ pub enum Filter {
     CommandLine,
     /// Those with a display scale of their own.
     Scaled,
+    /// Those with a newer version.
+    Updates,
 }
 
 impl Filter {
@@ -20,6 +22,7 @@ impl Filter {
             Filter::From(source) => source.label(),
             Filter::CommandLine => "Command line",
             Filter::Scaled => "Display scale",
+            Filter::Updates => "Updates",
         }
     }
 
@@ -29,6 +32,7 @@ impl Filter {
             Filter::From(source) => app.source == source,
             Filter::CommandLine => app.command_line,
             Filter::Scaled => app.scale.is_some(),
+            Filter::Updates => app.update.is_some(),
         }
     }
 }
@@ -124,7 +128,7 @@ pub fn when(then: Option<u64>, now: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use app_terminator_core::{
+    use app_manager_core::{
         Handle,
         scale::{Reach, Scale},
     };
@@ -146,6 +150,7 @@ mod tests {
             command_line: package == "gh",
             scalable: package != "gh",
             scale: (package == "cursor").then_some(Scale { percent: 100, reach: Reach::App }),
+            update: None,
             locked: None,
             note: None,
         }

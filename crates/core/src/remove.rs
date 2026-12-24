@@ -1,27 +1,19 @@
 //! Carries a confirmed plan out: the application first, its data only once that worked.
 
-use crate::{App, Handle, deb, env::Env, flatpak, leftovers::may_trash_data, plan::Plan, snap, trash::trash};
-use std::{
-    io::{BufRead, BufReader, Read},
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
+use crate::{
+    App, Handle, deb,
+    env::Env,
+    flatpak,
+    leftovers::may_trash_data,
+    plan::Plan,
+    run::{Failure, Progress, Stop, helper, run, run_helper},
+    snap,
+    trash::trash,
 };
-
-pub const HELPER: &str = "/usr/libexec/app-terminator-helper";
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Progress {
-    Step(String),
-    /// 0 to 100, from apt.
-    Percent(f32),
-}
-
-#[derive(Debug, PartialEq)]
-pub enum Failure {
-    /// The password prompt was closed or refused. Nothing changed.
-    NotAllowed,
-    Failed(String),
-}
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Done {
@@ -36,11 +28,13 @@ pub fn remove(app: &App, plan: &Plan, data: Option<&[PathBuf]>, env: &Env, progr
     if let Some(reason) = &app.locked {
         return Err(Failure::Failed(reason.clone()));
     }
-    progress(Progress::Step(format!("Removing {}", app.name)));
+    progress(Progress::step(format!("Removing {}", app.name)));
+    // (half a removal is worse than all of it, so nothing here can be stopped)
+    let stop = &Stop::default();
     let with_data = data.is_some();
     match &app.handle {
         Handle::Debian { package } => {
-            run(&mut debian_command(package, plan, with_data), progress)?;
+            run_helper(&mut debian_command(package, plan, with_data), stop, progress)?;
             let still = deb::Database::load(&env.dpkg).is_ok_and(|db| db.packages.contains_key(package));
             confirm_gone(still, app)?;
         }
@@ -50,19 +44,19 @@ pub fn remove(app: &App, plan: &Plan, data: Option<&[PathBuf]>, env: &Env, progr
             command.args(["uninstall", scope, "--app", "-y", "--noninteractive"]);
             // Its folder goes to the Trash below, not away for good as `--delete-data` would have it.
             command.args([id, branch]);
-            run(&mut command, progress)?;
+            run(&mut command, stop, progress)?;
             confirm_gone(flatpak::installed(id, branch, *system), app)?;
         }
         Handle::Snap { name } => {
             // Snap deletes the data either way. Without `--purge` it saves a snapshot first, which `snap restore` brings back.
             let mut command = Command::new("snap");
             command.arg("remove").args(with_data.then_some("--purge")).arg(name);
-            run(&mut command, progress)?;
+            run(&mut command, stop, progress)?;
             confirm_gone(snap::installed(name).unwrap_or(false), app)?;
         }
         Handle::AppImage { .. } | Handle::Manual { .. } => {
             if !plan.system_launchers.is_empty() {
-                run(&mut helper(&["launchers"], &plan.system_launchers)?, progress)?;
+                run_helper(&mut with_launchers(&["delete", "launchers"], &plan.system_launchers)?, stop, progress)?;
             }
         }
     }
@@ -81,7 +75,7 @@ pub fn remove(app: &App, plan: &Plan, data: Option<&[PathBuf]>, env: &Env, progr
         }
     }
     if let Some(chosen) = data {
-        progress(Progress::Step("Moving its data to the Trash".into()));
+        progress(Progress::step("Moving its data to the Trash"));
         for item in plan.data.iter().filter(|l| chosen.contains(&l.path) && exists(&l.path)) {
             let result = if may_trash_data(&item.path, env) { trash(&item.path) } else { Err(anyhow::anyhow!("protected folder")) };
             match result {
@@ -101,12 +95,8 @@ fn confirm_gone(still_there: bool, app: &App) -> Result<(), Failure> {
     if still_there { Err(Failure::Failed(format!("{} reported success, but {} is still installed.", app.source.label(), app.name))) } else { Ok(()) }
 }
 
-fn helper(args: &[&str], launchers: &[PathBuf]) -> Result<Command, Failure> {
-    if !Path::new(HELPER).exists() {
-        return Err(Failure::Failed("App Terminator’s helper is not installed. Install the .deb package to remove this one.".into()));
-    }
-    let mut command = Command::new("pkexec");
-    command.arg(HELPER).args(args);
+fn with_launchers(args: &[&str], launchers: &[PathBuf]) -> Result<Command, Failure> {
+    let mut command = helper(args)?;
     for launcher in launchers {
         command.arg("--launcher").arg(launcher);
     }
@@ -117,86 +107,23 @@ fn debian_command(package: &str, plan: &Plan, purge: bool) -> Command {
     let verb = if purge { "purge" } else { "remove" };
     let list = |set: &std::collections::BTreeSet<String>| set.iter().cloned().collect::<Vec<_>>().join(",");
     let (expect, install) = (list(&plan.packages.remove), list(&plan.packages.install));
-    let mut args = vec![verb, package, "--expect", &expect];
+    let mut args = vec!["delete", verb, package, "--expect", &expect];
     if !install.is_empty() {
         args.extend(["--install", &install]);
     }
-    helper(&args, &plan.system_launchers).unwrap_or_else(|_| {
+    with_launchers(&args, &plan.system_launchers).unwrap_or_else(|_| {
         // Not installed from the package: ask apt directly, never a helper from a folder the user can write to.
         let mut command = Command::new("pkexec");
-        command.args(["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-y", "-o", "APT::Status-Fd=1", verb, "--", package]);
+        command.args(["env", "DEBIAN_FRONTEND=noninteractive", "sh", "-c", "exec apt-get \"$@\" 3>&1", "apt-get"]);
+        command.args(["-y", "-o", "APT::Status-Fd=3", verb, "--", package]);
         command
     })
-}
-
-/// Runs `command`, passing apt's percentages on, and turns how it ended into an answer for the user.
-fn run(command: &mut Command, progress: &mut dyn FnMut(Progress)) -> Result<(), Failure> {
-    let name = command.get_program().to_string_lossy().into_owned();
-    let child = command.env("LC_ALL", "C.UTF-8").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
-    let mut child = child.map_err(|e| Failure::Failed(format!("{name} could not be started: {e}")))?;
-    let mut errors = child.stderr.take().expect("piped");
-    // Read apart, or a full pipe would stop the program while we wait for the other one.
-    let errors = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = errors.read_to_end(&mut bytes);
-        String::from_utf8_lossy(&bytes).into_owned()
-    });
-    let mut last = String::new();
-    for line in BufReader::new(child.stdout.take().expect("piped")).split(b'\n').map_while(Result::ok) {
-        let line = String::from_utf8_lossy(&line).into_owned();
-        match apt_percent(&line) {
-            Some(percent) => progress(Progress::Percent(percent)),
-            None if !line.trim().is_empty() => last = line,
-            None => {}
-        }
-    }
-    let status = child.wait().map_err(|e| Failure::Failed(e.to_string()))?;
-    let errors = errors.join().unwrap_or_default();
-    if status.success() {
-        return Ok(());
-    }
-    Err(explain(&name, status.code(), if errors.trim().is_empty() { &last } else { &errors }))
-}
-
-/// `pmstatus:vlc:40.0:Removing vlc (amd64)`.
-fn apt_percent(line: &str) -> Option<f32> {
-    line.strip_prefix("pmstatus:")?.split(':').nth(1)?.parse().ok()
-}
-
-fn explain(program: &str, code: Option<i32>, errors: &str) -> Failure {
-    let lower = errors.to_lowercase();
-    let refused = ["not authorized", "not allowed for user", "access denied", "authentication cancel", "request dismissed", "cancelled"];
-    if (program == "pkexec" && code == Some(126)) || refused.iter().any(|r| lower.contains(r)) {
-        return Failure::NotAllowed;
-    }
-    if lower.contains("could not get lock") || lower.contains("dpkg frontend lock") {
-        return Failure::Failed("Another program is installing or removing software. Try again when it is done.".into());
-    }
-    // The last line with something to say; apt and flatpak both put the reason there.
-    let line = errors.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("It gave no reason.");
-    let line = line.trim_start_matches("E: ").trim_start_matches("error: ").trim_start_matches("Error: ");
-    Failure::Failed(line.to_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Source, leftovers::Leftover, testing::*};
-
-    #[test]
-    fn endings_are_explained() {
-        assert_eq!(explain("pkexec", Some(126), "Request dismissed"), Failure::NotAllowed);
-        assert_eq!(explain("flatpak", Some(1), "error: Flatpak system operation Uninstall not allowed for user"), Failure::NotAllowed);
-        assert_eq!(
-            explain("pkexec", Some(100), "W: x\nE: Sub-process returned an error code (1)\n"),
-            Failure::Failed("Sub-process returned an error code (1)".into())
-        );
-        assert!(
-            matches!(explain("pkexec", Some(100), "E: Could not get lock /var/lib/dpkg/lock-frontend"), Failure::Failed(m) if m.starts_with("Another program"))
-        );
-        assert_eq!(apt_percent("pmstatus:vlc:40.0:Removing vlc"), Some(40.0));
-        assert_eq!(apt_percent("Removing vlc ..."), None);
-    }
 
     #[test]
     fn nothing_outside_the_plan_or_the_safe_folders_is_touched() {

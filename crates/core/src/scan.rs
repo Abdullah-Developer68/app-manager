@@ -232,6 +232,7 @@ impl Sorter<'_> {
             note: None,
             scalable: false,
             scale: None,
+            update: None,
         }
     }
 

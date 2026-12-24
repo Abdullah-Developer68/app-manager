@@ -37,12 +37,13 @@ fn parse(line: &str, user_root: &std::path::Path) -> Option<App> {
         note: None,
         scalable: false,
         scale: None,
+        update: None,
         handle: Handle::Flatpak { id, branch, system },
     })
 }
 
 /// `444.3 MB` (with a no-break space) in bytes.
-fn parse_size(text: &str) -> Option<u64> {
+pub(crate) fn parse_size(text: &str) -> Option<u64> {
     let split = text.find(|c: char| !c.is_ascii_digit() && c != '.')?;
     let scale = match text[split..].trim() {
         "bytes" | "byte" | "B" => 1.0,
@@ -64,6 +65,13 @@ pub fn running() -> Vec<String> {
 pub fn installed(id: &str, branch: &str, system: bool) -> bool {
     let scope = if system { "--system" } else { "--user" };
     Command::new("flatpak").args(["info", scope, id, branch]).output().is_ok_and(|o| o.status.success())
+}
+
+/// Which build of an application is installed.
+pub fn commit(id: &str, branch: &str, system: bool) -> Option<String> {
+    let scope = if system { "--system" } else { "--user" };
+    let out = Command::new("flatpak").args(["info", "--show-commit", scope, id, branch]).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
 #[cfg(test)]

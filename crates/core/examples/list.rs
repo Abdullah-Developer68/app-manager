@@ -1,6 +1,6 @@
 //! Prints what the app would show: `list` for every application, `list NAME` for what removing one would do. Changes nothing.
 
-use app_terminator_core::{env::Env, human_size, plan, scan};
+use app_manager_core::{env::Env, human_size, plan, scan};
 
 fn main() {
     let env = Env::system();

@@ -1,5 +1,5 @@
 [package]
-name = "app-terminator-core"
+name = "app-manager-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

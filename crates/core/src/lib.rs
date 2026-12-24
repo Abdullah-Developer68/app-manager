@@ -1,23 +1,27 @@
-//! Finds installed applications, works out what removing one would do, and does it. No UI in here.
+//! Finds installed applications, updates them, works out what removing one would do, and does it. No UI in here.
 //!
 //! * [`scan`] lists the applications ([`App`]) from every source.
 //! * [`plan`] says what would go with one: other packages, launchers, and the data it left in the home folder.
 //! * [`remove`] carries a confirmed plan out.
+//! * [`update`] looks for newer versions of the applications and of everything else, and installs them.
 
 pub mod appimage;
 pub mod deb;
 pub mod desktop;
 pub mod env;
 pub mod flatpak;
+pub mod former;
 pub mod icons;
 pub mod leftovers;
 pub mod plan;
 pub mod remove;
+pub mod run;
 pub mod running;
 pub mod scale;
 pub mod scan;
 pub mod snap;
 pub mod trash;
+pub mod update;
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -123,6 +127,8 @@ pub struct App {
     /// It has a launcher and opens windows, so it can be given a scale of its own.
     pub scalable: bool,
     pub scale: Option<scale::Scale>,
+    /// A newer version that can be installed, filled in by [`update::mark`].
+    pub update: Option<update::Offer>,
 }
 
 impl App {
@@ -191,6 +197,7 @@ pub(crate) mod testing {
             note: None,
             scalable: false,
             scale: None,
+            update: None,
         }
     }
 
@@ -201,7 +208,7 @@ pub(crate) mod testing {
 
     impl TempHome {
         pub fn new(name: &str) -> Self {
-            let home = std::env::temp_dir().join(format!("app-terminator-{}-{name}", std::process::id()));
+            let home = std::env::temp_dir().join(format!("app-manager-{}-{name}", std::process::id()));
             std::fs::create_dir_all(&home).unwrap();
             let mut env = Env::at(&home.canonicalize().unwrap());
             env.path = vec![env.home.join(".local/bin")]; // not the programs of the machine running the test

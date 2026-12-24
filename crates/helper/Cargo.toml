@@ -1,10 +1,10 @@
 [package]
-name = "app-terminator-helper"
+name = "app-manager-helper"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "The only part of App Terminator that runs as root (through pkexec)."
+description = "The only part of App Manager that runs as root (through pkexec)."
 
 [dependencies]
-app-terminator-core = { path = "../core" }
+app-manager-core = { path = "../core" }

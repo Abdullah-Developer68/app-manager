@@ -1,6 +1,6 @@
 //! The window's glass: the wallpaper blurred, bent along the rim and lit from the top left. Made once per window size, off the main thread.
 
-use app_terminator_core::scan::setting;
+use app_manager_core::scan::setting;
 use gpui::{DevicePixels, RenderImage, SvgRenderer, SvgSize};
 use image::{Frame, RgbaImage, imageops};
 use std::{path::PathBuf, sync::Arc};
@@ -228,7 +228,7 @@ mod tests {
 
     #[test]
     fn big_vector_icons_are_drawn_small_and_empty_ones_are_skipped() {
-        let dir = std::env::temp_dir().join(format!("app-terminator-icons-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("app-manager-icons-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let svg = SvgRenderer::new(Arc::new(()));
         let draw = |name: &str, body: &str| {

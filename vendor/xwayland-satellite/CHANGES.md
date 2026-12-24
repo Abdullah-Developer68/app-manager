@@ -2,7 +2,7 @@
 
 This is [xwayland-satellite](https://github.com/Supreeeme/xwayland-satellite) 0.8.3 (commit `b83eab900644e4c7c77982ce3d44cb490f0c5e1d`),
 by Shawn Wallace and contributors, under the Mozilla Public License 2.0 next to this file. The changed files stay under that licence. Its
-own program, build script, tests, fonts and optional features (systemd, fontconfig) are not here: `app-terminator-scale` uses it as a
+own program, build script, tests, fonts and optional features (systemd, fontconfig) are not here: `app-manager-scale` uses it as a
 library, with one copy running for each app that has its own scale.
 
 **Its own scale for the app**

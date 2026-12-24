@@ -1,11 +1,11 @@
 //! The question before anything is deleted, with everything that would go along listed in it.
 
 use crate::{
-    app::Terminator,
+    app::{Manager, Work},
     theme::{PANEL_RADIUS, Palette, RADIUS},
     ui::{Kind, app_icon, button, checkbox, icon, radio, ring, spinner},
 };
-use app_terminator_core::{
+use app_manager_core::{
     App, Handle, Source, human_size,
     leftovers::{Leftover, disk_usage},
     plan,
@@ -24,7 +24,7 @@ pub struct Dialog {
     before: Option<FocusHandle>,
 }
 
-impl Terminator {
+impl Manager {
     pub fn ask(&mut self, app: App, window: &mut Window, cx: &mut Context<Self>) {
         if self.jobs.contains_key(&app.key) {
             return;
@@ -82,7 +82,7 @@ impl Terminator {
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Dialog { app, with_data, plan: Some(Ok(plan)), ticked, .. }) = self.dialog.take() else { return };
         window.focus(&self.focus.clone(), cx);
-        self.start(app, plan, with_data.then(|| ticked.into_iter().collect()), cx);
+        self.enqueue(Work::Delete(app, plan, with_data.then(|| ticked.into_iter().collect())), cx);
     }
 
     pub fn render_dialog(&self, dialog: &Dialog, p: &Palette, window: &Window, cx: &mut Context<Self>) -> AnyElement {

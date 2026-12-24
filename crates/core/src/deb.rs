@@ -80,7 +80,7 @@ const SYSTEM: &[&str] = &[
     "shim-signed",
     "linux-generic",
     "linux-image-generic",
-    "app-terminator",
+    "app-manager",
 ];
 
 /// Why a removal that takes `package` along must not happen, if it must not.
@@ -410,7 +410,7 @@ mod tests {
             Package: both\nStatus: install ok installed\nArchitecture: i386\n\n\
             Package: old\nStatus: deinstall ok config-files\nArchitecture: amd64\n";
         let db = Database::parse(status);
-        let at = std::env::temp_dir().join(format!("app-terminator-lists-{}", std::process::id()));
+        let at = std::env::temp_dir().join(format!("app-manager-lists-{}", std::process::id()));
         let dpkg = at.join("dpkg");
         std::fs::create_dir_all(dpkg.join("info")).unwrap();
         std::fs::create_dir_all(at.join("apt")).unwrap();
@@ -481,7 +481,7 @@ mod tests {
     #[test]
     fn only_packages_with_settings_or_a_cleanup_script_are_said_to_purge_more() {
         let db = Database::parse("Package: a\nStatus: install ok installed\nConffiles:\n /etc/a 12ab\n\nPackage: b\nStatus: install ok installed\n");
-        let dpkg = std::env::temp_dir().join(format!("app-terminator-dpkg-{}", std::process::id()));
+        let dpkg = std::env::temp_dir().join(format!("app-manager-dpkg-{}", std::process::id()));
         std::fs::create_dir_all(dpkg.join("info")).unwrap();
         assert!(db.purge_takes_more(&dpkg, "a") && !db.purge_takes_more(&dpkg, "b"));
         std::fs::write(dpkg.join("info/b.postrm"), "[ \"$1\" = purge ] && rm -r /var/lib/b\n").unwrap();

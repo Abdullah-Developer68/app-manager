@@ -1,11 +1,11 @@
 //! Choosing the display scale of an application: in the details pane, and for all that have one on a page of their own.
 
 use crate::{
-    app::Terminator,
+    app::Manager,
     theme::{Palette, RADIUS, ROW},
     ui::{self, app_icon, choice_grid, icon, icon_button, segmented, spinner, tip},
 };
-use app_terminator_core::{
+use app_manager_core::{
     App,
     scale::{self, Reach, Scale},
 };
@@ -26,15 +26,11 @@ fn reach_label(reach: Reach) -> &'static str {
 }
 
 /// What a click on one of the choices for `key` does.
-fn setter<T: 'static>(
-    this: Entity<Terminator>,
-    key: String,
-    scale: impl Fn(T) -> Option<Scale> + 'static,
-) -> impl Fn(T, &mut Window, &mut gpui::App) + 'static {
+fn setter<T: 'static>(this: Entity<Manager>, key: String, scale: impl Fn(T) -> Option<Scale> + 'static) -> impl Fn(T, &mut Window, &mut gpui::App) + 'static {
     move |value, _, cx| this.update(cx, |this, cx| this.set_scale(&key, scale(value), cx))
 }
 
-impl Terminator {
+impl Manager {
     /// The launcher is written right here: it is a small file, and two clicks in a row have to stay in order.
     pub fn set_scale(&mut self, key: &str, scale: Option<Scale>, cx: &mut Context<Self>) {
         let Some(at) = self.apps.iter().position(|a| a.key == key && a.scale != scale) else { return };

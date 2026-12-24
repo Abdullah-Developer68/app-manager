@@ -1,7 +1,7 @@
-//! What the user chose in Settings, kept in `~/.config/app-terminator/settings.json`.
+//! What the user chose in Settings, kept in `~/.config/app-manager/settings.json`.
 
 use crate::theme::{Appearance, Glass};
-use app_terminator_core::env::Env;
+use app_manager_core::env::Env;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -22,7 +22,7 @@ impl Default for Prefs {
 }
 
 fn file(env: &Env) -> PathBuf {
-    env.config.join("app-terminator/settings.json")
+    env.config.join("app-manager/settings.json")
 }
 
 impl Prefs {

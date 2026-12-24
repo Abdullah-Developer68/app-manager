@@ -1,6 +1,6 @@
 //! Starts one application at a display scale of its own, and stays in the background until it has closed.
 //!
-//!     app-terminator-scale PERCENT app|screen -- COMMAND…
+//!     app-manager-scale PERCENT app|screen -- COMMAND…
 //!
 //! * `app`: the application gets a display layer to itself ([`layer`]), a second Xwayland that shows its windows pixel by pixel.
 //! * `screen`: the whole screen takes the scale until the application has closed ([`screen`]).
@@ -15,7 +15,7 @@ mod notice;
 mod screen;
 
 use anyhow::{Context, Result};
-use app_terminator_core::{
+use app_manager_core::{
     desktop,
     env::Env,
     scale::{self, Reach, Scale},
@@ -33,7 +33,7 @@ fn main() -> ExitCode {
     let text = |i: usize| words.get(i).map(|w| w.to_string_lossy().into_owned()).unwrap_or_default();
     let scale = Scale::from_words(&text(0), &text(1));
     let (Ok(scale), true, true) = (scale, text(2) == "--", words.len() > 3) else {
-        eprintln!("Usage: app-terminator-scale PERCENT app|screen -- COMMAND…\nStarts COMMAND at a display scale of its own.");
+        eprintln!("Usage: app-manager-scale PERCENT app|screen -- COMMAND…\nStarts COMMAND at a display scale of its own.");
         return ExitCode::from(2);
     };
     let command = words.split_off(3);
@@ -49,7 +49,7 @@ fn main() -> ExitCode {
     match started {
         Ok(code) => code,
         Err(problem) => {
-            eprintln!("app-terminator-scale: {problem:#}");
+            eprintln!("app-manager-scale: {problem:#}");
             notice::show("Could not set the display scale", "The app starts at the usual scale instead.");
             plainly(&command)
         }

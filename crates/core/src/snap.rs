@@ -1,9 +1,10 @@
 //! Snaps, asked from snapd over its socket: the `snap` command prints neither sizes nor types.
 
-use crate::{App, Handle, Source};
+use crate::{App, Handle, Source, update::Offer};
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 use std::{
+    collections::HashMap,
     io::{Read, Write},
     os::unix::net::UnixStream,
     path::PathBuf,
@@ -30,6 +31,8 @@ struct Snap {
     #[serde(default)]
     installed_size: u64,
     #[serde(default)]
+    download_size: u64,
+    #[serde(default)]
     install_date: String,
     #[serde(rename = "type", default)]
     kind: String,
@@ -44,22 +47,43 @@ struct SnapApp {
     desktop_file: Option<PathBuf>,
 }
 
+const INSTALLED: &str = "/v2/snaps";
+
 pub fn list() -> Vec<App> {
-    query().map(|snaps| snaps.into_iter().filter_map(convert).collect()).unwrap_or_default()
+    query(INSTALLED).map(|snaps| snaps.into_iter().filter_map(convert).collect()).unwrap_or_default()
 }
 
 pub fn installed(name: &str) -> Result<bool> {
-    Ok(query()?.iter().any(|s| s.name == name))
+    Ok(query(INSTALLED)?.iter().any(|s| s.name == name))
 }
 
-fn query() -> Result<Vec<Snap>> {
+/// The versions of the installed snaps, by name.
+pub fn versions() -> HashMap<String, String> {
+    query(INSTALLED).unwrap_or_default().into_iter().map(|s| (s.name, s.version)).collect()
+}
+
+/// The snaps the store has something newer for.
+pub fn newer() -> Result<Vec<Offer>> {
+    let offer = |s: Snap| Offer {
+        key: format!("snap:{}", s.name),
+        name: s.name,
+        source: Source::Snap,
+        old: String::new(),
+        new: s.version,
+        download: Some(s.download_size).filter(|size| *size > 0),
+    };
+    Ok(query("/v2/find?select=refresh")?.into_iter().map(offer).collect())
+}
+
+fn query(what: &str) -> Result<Vec<Snap>> {
     if !std::path::Path::new(SOCKET).exists() {
         return Ok(Vec::new());
     }
     let mut stream = UnixStream::connect(SOCKET).context("connecting to snapd")?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    // (the store may have to be asked first)
+    stream.set_read_timeout(Some(Duration::from_secs(if what == INSTALLED { 10 } else { 40 })))?;
     // HTTP/1.0: the reply comes in one piece and ends with the connection.
-    stream.write_all(b"GET /v2/snaps HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
+    write!(stream, "GET {what} HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
     let mut reply = Vec::new();
     stream.read_to_end(&mut reply)?;
     parse(&reply)
@@ -68,7 +92,10 @@ fn query() -> Result<Vec<Snap>> {
 fn parse(reply: &[u8]) -> Result<Vec<Snap>> {
     let split = reply.windows(4).position(|w| w == b"\r\n\r\n").context("snapd sent no answer")?;
     if !reply.split(|b| *b == b' ').nth(1).is_some_and(|code| code == b"200") {
-        bail!("snapd refused to list its snaps");
+        // `{"type":"error","result":{"message":"…"}}`
+        let answer: Option<serde_json::Value> = serde_json::from_slice(&reply[split + 4..]).ok();
+        let reason = answer.as_ref().and_then(|a| a["result"]["message"].as_str());
+        bail!("{}", reason.unwrap_or("snapd refused to list its snaps"));
     }
     Ok(serde_json::from_slice::<Reply>(&reply[split + 4..])?.result)
 }
@@ -98,6 +125,7 @@ fn convert(s: Snap) -> Option<App> {
         note: None,
         scalable: false,
         scale: None,
+        update: None,
         handle: Handle::Snap { name: s.name },
     })
 }
@@ -147,5 +175,7 @@ X: y
         let apps: Vec<App> = parse(reply.as_bytes()).unwrap().into_iter().filter_map(convert).collect();
         assert_eq!(apps.iter().map(|a| (a.name.as_str(), a.command_line)).collect::<Vec<_>>(), [("Ghostty", false), ("mongo", true)]);
         assert!(parse(b"HTTP/1.0 403 Forbidden\r\n\r\n{}").is_err());
+        let error = parse(b"HTTP/1.0 500 X\r\n\r\n{\"type\":\"error\",\"result\":{\"message\":\"no network\"}}").err().unwrap();
+        assert_eq!(error.to_string(), "no network");
     }
 }
