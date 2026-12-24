@@ -1,7 +1,7 @@
 //! Small cards in the corner that say how something ended.
 
 use crate::{
-    app::Terminator,
+    app::Manager,
     theme::{PANEL_RADIUS, Palette},
     ui::{Kind, button, icon, icon_button},
 };
@@ -16,7 +16,7 @@ pub struct Notice {
     trash: bool,
 }
 
-impl Terminator {
+impl Manager {
     /// Good news leaves by itself; bad news waits to be read.
     pub fn notify_user(&mut self, title: String, text: String, failed: bool, trash: bool, cx: &mut Context<Self>) {
         self.next_notice += 1;

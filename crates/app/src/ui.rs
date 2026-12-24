@@ -60,12 +60,18 @@ pub fn icon_button(id: impl Into<ElementId>, name: &'static str, label: impl Int
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
     Plain,
+    /// The one thing a page is for.
+    Accent,
     Danger,
 }
 
 pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Kind, enabled: bool, p: &Palette) -> Stateful<Div> {
     let (p, label) = (*p, label.into());
-    let (fill, text) = if kind == Kind::Danger { (p.danger, p.on_fill) } else { (p.raised, p.text) };
+    let (fill, text) = match kind {
+        Kind::Plain => (p.raised, p.text),
+        Kind::Accent => (p.accent, p.on_fill),
+        Kind::Danger => (p.danger, p.on_fill),
+    };
     div()
         .id(id)
         .role(Role::Button)
@@ -79,14 +85,14 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Ki
         .rounded(RADIUS)
         .bg(fill)
         .border_1()
-        .border_color(if kind == Kind::Danger { gpui::transparent_black() } else { p.border })
+        .border_color(if kind == Kind::Plain { p.border } else { gpui::transparent_black() })
         .text_size(px(13.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(text)
         .child(label)
         .map(|d| {
             if enabled {
-                let hover = if kind == Kind::Danger { p.danger.opacity(0.88) } else { p.raised.opacity(1.9) };
+                let hover = if kind == Kind::Plain { p.raised.opacity(1.9) } else { fill.opacity(0.88) };
                 d.tab_index(0).cursor_pointer().hover(move |s| s.bg(hover)).active(|s| s.opacity(0.8)).focus_visible(move |s| s.shadow(ring(&p)))
             } else {
                 d.opacity(0.45)

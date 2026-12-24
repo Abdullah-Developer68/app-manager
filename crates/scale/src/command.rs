@@ -1,6 +1,6 @@
 //! What has to change in a command so that the application opens its windows in the layer.
 
-use app_terminator_core::scale::Scale;
+use app_manager_core::scale::Scale;
 use std::{
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
@@ -154,7 +154,7 @@ fn flatpak_engine(name: &OsStr, installations: &[PathBuf]) -> Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use app_terminator_core::scale::Reach;
+    use app_manager_core::scale::Reach;
 
     const SCALE: Scale = Scale { percent: 125, reach: Reach::App };
 
@@ -181,7 +181,7 @@ mod tests {
 
     #[test]
     fn browsers_are_found_inside_a_flatpak() {
-        let root = std::env::temp_dir().join(format!("app-terminator-flatpaks-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("app-manager-flatpaks-{}", std::process::id()));
         for (app, file) in [("org.x.Chat", "extra/chat/chrome_100_percent.pak"), ("org.x.Web", "web/libxul.so"), ("org.x.Tool", "share/a/libxul.so")] {
             let file = root.join("app").join(app).join("current/active/files").join(file);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -195,7 +195,7 @@ mod tests {
 
     #[test]
     fn browsers_are_told_on_their_command_line() {
-        let folder = std::env::temp_dir().join(format!("app-terminator-engine-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("app-manager-engine-{}", std::process::id()));
         std::fs::create_dir_all(folder.join("bin")).unwrap();
         for file in ["chrome_100_percent.pak", "app", "bin/app"] {
             std::fs::write(folder.join(file), "x").unwrap();

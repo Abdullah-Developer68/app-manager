@@ -1,13 +1,13 @@
 //! The Settings page.
 
 use crate::{
-    app::Terminator,
+    app::Manager,
     theme::{Appearance, Glass, PANEL_RADIUS, Palette},
     ui::{icon, segmented},
 };
 use gpui::{AnyElement, Context, div, prelude::*, px};
 
-impl Terminator {
+impl Manager {
     pub fn render_settings(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let this = cx.entity().downgrade();
         let set = move |change: fn(&mut crate::prefs::Prefs, u8)| {
@@ -50,7 +50,7 @@ impl Terminator {
                             .text_size(px(12.))
                             .line_height(px(18.))
                             .text_color(p.text_3)
-                            .child(format!("App Terminator {}", env!("CARGO_PKG_VERSION")))
+                            .child(format!("App Manager {}", env!("CARGO_PKG_VERSION")))
                             .child("Data and hand-installed apps go to the Trash. Apps from Debian, Flatpak and Snap are uninstalled for good."),
                     ),
             )

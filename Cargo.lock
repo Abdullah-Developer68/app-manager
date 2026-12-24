@@ -189,11 +189,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
-name = "app-terminator"
-version = "0.2.0"
+name = "app-manager"
+version = "0.3.0"
 dependencies = [
  "anyhow",
- "app-terminator-core",
+ "app-manager-core",
  "async-channel",
  "cosmic-text",
  "fontconfig-parser",
@@ -206,8 +206,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "app-terminator-core"
-version = "0.2.0"
+name = "app-manager-core"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -215,18 +215,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "app-terminator-helper"
-version = "0.2.0"
+name = "app-manager-helper"
+version = "0.3.0"
 dependencies = [
- "app-terminator-core",
+ "app-manager-core",
 ]
 
 [[package]]
-name = "app-terminator-scale"
-version = "0.2.0"
+name = "app-manager-scale"
+version = "0.3.0"
 dependencies = [
  "anyhow",
- "app-terminator-core",
+ "app-manager-core",
  "libc",
  "serde",
  "serde_json",

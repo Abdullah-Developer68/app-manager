@@ -1,5 +1,5 @@
 [package]
-name = "app-terminator"
+name = "app-manager"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,7 +7,7 @@ publish.workspace = true
 description = "Lists every installed application and removes the one you choose, with or without its data."
 
 [dependencies]
-app-terminator-core = { path = "../core" }
+app-manager-core = { path = "../core" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -67,7 +67,7 @@ pub fn parse(path: &Path, text: &str, locale: &str) -> Option<Launcher> {
             }
             "StartupWMClass" => out.wm_class = value,
             "Terminal" => out.terminal = value == "true",
-            "X-AppTerminator-Original" => out.original = Some(value.into()),
+            "X-AppManager-Original" => out.original = Some(value.into()),
             "NoDisplay" | "Hidden" if value == "true" => out.visible = false,
             "X-Flatpak" => out.flatpak = Some(value),
             "X-SnapInstanceName" => out.snap = Some(value),

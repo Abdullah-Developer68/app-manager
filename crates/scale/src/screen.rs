@@ -152,7 +152,7 @@ struct Record {
 impl Record {
     /// The record, locked until it is dropped. Leaves out users that have crashed.
     fn open() -> Result<(File, Self)> {
-        let folder = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").context("no XDG_RUNTIME_DIR")?).join("app-terminator");
+        let folder = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").context("no XDG_RUNTIME_DIR")?).join("app-manager");
         std::fs::create_dir_all(&folder)?;
         let mut file = File::options().read(true).write(true).create(true).truncate(false).open(folder.join("screen.json"))?;
         file.lock()?;
@@ -233,7 +233,7 @@ fn is(now: &HashMap<String, f64>, wanted: impl Fn(&str) -> Option<f64>) -> bool 
 impl Drop for Changed {
     fn drop(&mut self) {
         if let Err(problem) = Self::undo() {
-            eprintln!("app-terminator-scale: the screen keeps its scale: {problem:#}");
+            eprintln!("app-manager-scale: the screen keeps its scale: {problem:#}");
         }
     }
 }

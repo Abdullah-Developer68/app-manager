@@ -1,4 +1,4 @@
-# App Terminator design system
+# App Manager design system
 
 The look is studied from [RustyFiles](https://github.com/gelenmedya/rustyfiles) (its screenshots and palette notes, MIT). The code here is our own.
 Values live in [`theme.rs`](../crates/app/src/theme.rs); this page says why they are what they are.
@@ -27,6 +27,10 @@ Values live in [`theme.rs`](../crates/app/src/theme.rs); this page says why they
 6. **Movement only shows work in progress.** Nothing slides in for show.
 7. **Say when a change counts.** A new display scale shows from the next start, so the text under it says that, and says to wait while the
    desktop has not noticed yet.
+8. **One filled button per page.** Accent fills the one thing the page is for: *Update everything*, and *Update* in the details. The
+   buttons in the rows are plain, or a long list would shout. Red stays with deletion.
+9. **Never say more than is known.** “Up to date” needs an answer from the source. Without one, the page says who did not answer; and what
+   nobody keeps count of says that instead of looking current.
 
 ## Colour
 

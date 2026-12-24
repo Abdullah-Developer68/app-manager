@@ -1,5 +1,5 @@
 [package]
-name = "app-terminator-scale"
+name = "app-manager-scale"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,7 +7,7 @@ publish.workspace = true
 description = "Starts one application at a display scale of its own."
 
 [dependencies]
-app-terminator-core = { path = "../core" }
+app-manager-core = { path = "../core" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

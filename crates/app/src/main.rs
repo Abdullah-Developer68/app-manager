@@ -1,4 +1,4 @@
-//! App Terminator: every installed application in one list, and a delete button that works.
+//! App Manager: every installed application in one list, with its updates, and a delete button that works.
 
 mod app;
 mod assets;
@@ -14,13 +14,14 @@ mod settings;
 mod text_input;
 mod theme;
 mod ui;
+mod updates;
 
-use app_terminator_core::env::Env;
+use app_manager_core::{env::Env, former};
 use gpui::{App, Bounds, KeyBinding, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions, prelude::*, px, size};
 
-const USAGE: &str = "App Terminator: see every installed application and delete the ones you choose.
+const USAGE: &str = "App Manager: see, update and delete the applications on this computer.
 
-Usage: app-terminator [NAME]
+Usage: app-manager [NAME]
 
   NAME        open with the delete dialog for this application (its name, package or Flatpak id)
   --version   print the version
@@ -29,7 +30,7 @@ Usage: app-terminator [NAME]
 fn main() {
     let ask = match std::env::args().nth(1).as_deref() {
         Some("--help" | "-h") => return println!("{USAGE}"),
-        Some("--version" | "-V") => return println!("app-terminator {}", env!("CARGO_PKG_VERSION")),
+        Some("--version" | "-V") => return println!("app-manager {}", env!("CARGO_PKG_VERSION")),
         Some(flag) if flag.starts_with('-') => {
             eprintln!("Unknown option {flag}\n\n{USAGE}");
             std::process::exit(2);
@@ -37,6 +38,7 @@ fn main() {
         name => name.map(str::to_owned),
     };
     let env = Env::system();
+    former::take_over(&env);
     let prefs = prefs::Prefs::load(&env);
     let early = early::Early::begin(&env, &prefs);
     cosmic_text::set_system_font_loader(fonts::load);
@@ -56,18 +58,17 @@ fn main() {
             KeyBinding::new("ctrl-w", app::Quit, None),
             KeyBinding::new("ctrl-q", app::Quit, None),
         ]);
-        cx.on_action(|_: &app::Quit, cx| cx.quit());
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(app::WINDOW_SIZE.0 as f32), px(app::WINDOW_SIZE.1 as f32)), cx))),
             window_min_size: Some(size(px(720.), px(540.))),
-            titlebar: Some(gpui::TitlebarOptions { title: Some("App Terminator".into()), appears_transparent: true, ..Default::default() }),
+            titlebar: Some(gpui::TitlebarOptions { title: Some("App Manager".into()), appears_transparent: true, ..Default::default() }),
             // The corners are ours to round, so the window has to be see-through there.
             window_background: WindowBackgroundAppearance::Transparent,
             window_decorations: Some(WindowDecorations::Client),
-            app_id: Some("app-terminator".into()),
+            app_id: Some("app-manager".into()),
             ..Default::default()
         };
-        let opened = cx.open_window(options, |window, cx| cx.new(|cx| app::Terminator::new(env, prefs, ask, early, window, cx)));
+        let opened = cx.open_window(options, |window, cx| cx.new(|cx| app::Manager::new(env, prefs, ask, early, window, cx)));
         cx.spawn(async move |_| {
             if let Err(error) = opened.await {
                 eprintln!("The window could not be opened: {error:#}");

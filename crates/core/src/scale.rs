@@ -1,7 +1,7 @@
 //! A display scale of its own for one application.
 //!
 //! The choice lives in the application's launcher and nowhere else: each `Exec` line is led by a small script, which hands the command to
-//! `app-terminator-scale`. A launcher in the home folder is changed in place. One that belongs to a package is copied there first, where
+//! `app-manager-scale`. A launcher in the home folder is changed in place. One that belongs to a package is copied there first, where
 //! the desktop prefers it; the copy remembers its original, so it can follow updates and go away again.
 
 use crate::{App, desktop, env::Env};
@@ -14,14 +14,14 @@ use std::{
 };
 
 /// The program that starts an application at its own scale.
-pub const RUNNER: &str = "/usr/libexec/app-terminator-scale";
+pub const RUNNER: &str = "/usr/libexec/app-manager-scale";
 /// What can be chosen, in percent.
 pub const CHOICES: [u16; 5] = [100, 125, 150, 175, 200];
 
-const SCRIPT: &str = "app-terminator/scaled";
-const ORIGINAL: &str = "X-AppTerminator-Original";
+const SCRIPT: &str = "app-manager/scaled";
+const ORIGINAL: &str = "X-AppManager-Original";
 /// Where `DBusActivatable=true` goes meanwhile: it makes the desktop skip the `Exec` line.
-const ACTIVATABLE: &str = "X-AppTerminator-DBusActivatable";
+const ACTIVATABLE: &str = "X-AppManager-DBusActivatable";
 
 /// What changes its scale while the application runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -79,17 +79,22 @@ pub fn lead(words: &[String]) -> Option<(Scale, usize)> {
     ours.then(|| Scale::from_words(percent, reach).ok())?.map(|scale| (scale, 4))
 }
 
-/// Runs the application at its scale, or as usual once App Terminator is no longer installed.
+/// Runs the application at its scale, or as usual once App Manager is no longer installed.
 fn script() -> String {
     format!(
         "#!/bin/sh\n\
-         # Written by App Terminator, for the launchers of apps with their own display scale.\n\
-         # It starts them as usual once App Terminator is no longer installed.\n\
+         # Written by App Manager, for the launchers of apps with their own display scale.\n\
+         # It starts them as usual once App Manager is no longer installed.\n\
          [ -x {RUNNER} ] && exec {RUNNER} \"$@\"\n\
          while [ \"$1\" != -- ]; do shift; done\n\
          shift\n\
          exec \"$@\"\n"
     )
+}
+
+fn write_script(env: &Env) -> Result<()> {
+    let path = env.data.join(SCRIPT);
+    if std::fs::read_to_string(&path).ok().as_deref() == Some(&script()) { Ok(()) } else { write(&path, &script(), Some(0o755)) }
 }
 
 /// A path as it has to be written in an `Exec` line.
@@ -193,10 +198,7 @@ pub fn set(app: &App, scale: Option<Scale>, env: &Env) -> Result<()> {
         bail!("{} has no launcher that could hold its scale.", app.name);
     }
     if scale.is_some() {
-        let path = env.data.join(SCRIPT);
-        if std::fs::read_to_string(&path).ok().as_deref() != Some(&script()) {
-            write(&path, &script(), Some(0o755))?;
-        }
+        write_script(env)?;
     }
     let home = env.data.join("applications");
     for (path, name) in launchers {
@@ -217,6 +219,17 @@ pub fn set(app: &App, scale: Option<Scale>, env: &Env) -> Result<()> {
             if new != text {
                 write(&path, &new, None)?;
             }
+        }
+    }
+    Ok(())
+}
+
+/// Changes the text of the launchers in the home folder with `change`, after writing the script they may then need.
+pub(crate) fn take_over(env: &Env, change: &dyn Fn(&str) -> Option<String>) -> Result<()> {
+    write_script(env)?;
+    for path in desktop::files(&env.data.join("applications")) {
+        if let Some(new) = std::fs::read_to_string(&path).ok().and_then(|text| change(&text)) {
+            write(&path, &new, None)?;
         }
     }
     Ok(())
@@ -246,7 +259,7 @@ pub fn refresh(path: &Path, env: &Env) -> Result<bool> {
     Ok(true)
 }
 
-/// Brings all copied launchers in line with their originals: applications get updated and removed without App Terminator, too.
+/// Brings all copied launchers in line with their originals: applications get updated and removed without App Manager, too.
 pub fn refresh_all(env: &Env) -> bool {
     let files = desktop::files(&env.data.join("applications"));
     files.iter().fold(false, |any, path| refresh(path, env).unwrap_or(false) | any)
@@ -288,7 +301,7 @@ mod tests {
         assert_eq!((after.scale, &after.exec), (Some(HUNDRED), &before.exec), "the command itself reads as before");
         set(&app, Some(Scale { percent: 150, reach: Reach::Screen }), &home.env).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(text.matches("app-terminator/scaled").count(), 1, "{text}");
+        assert_eq!(text.matches("app-manager/scaled").count(), 1, "{text}");
         assert!(text.contains("scaled 150 screen -- /usr/bin/env GDK_DPI_SCALE=0.50 \"/home/a b/Albion-Online\" %U\n"), "{text}");
         let script = home.env.data.join(SCRIPT);
         assert_eq!(std::fs::metadata(script).unwrap().permissions().mode() & 0o777, 0o755);
@@ -377,8 +390,8 @@ mod tests {
     #[test]
     fn only_our_lead_is_taken_off() {
         let words = |s: &str| s.split(' ').map(str::to_owned).collect::<Vec<_>>();
-        assert_eq!(lead(&words("/h/.local/share/app-terminator/scaled 125 screen -- draw")), Some((Scale { percent: 125, reach: Reach::Screen }, 4)));
-        for other in ["draw 125 screen -- x", "/h/app-terminator/scaled 5 app -- x", "/h/app-terminator/scaled 100 all -- x", "draw"] {
+        assert_eq!(lead(&words("/h/.local/share/app-manager/scaled 125 screen -- draw")), Some((Scale { percent: 125, reach: Reach::Screen }, 4)));
+        for other in ["draw 125 screen -- x", "/h/app-manager/scaled 5 app -- x", "/h/app-manager/scaled 100 all -- x", "draw"] {
             assert_eq!(lead(&words(other)), None, "{other}");
         }
     }

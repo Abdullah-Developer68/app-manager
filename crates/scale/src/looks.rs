@@ -1,7 +1,7 @@
 //! What GNOME tells X11 programs about fonts, theme and pointer, read from its settings. The session's own X11 display has a service for
 //! this; the layer has to do it itself.
 
-use app_terminator_core::{desktop, env::Env, scan};
+use app_manager_core::{desktop, env::Env, scan};
 use std::path::Path;
 use xwayland_satellite::{AppNames, AppSettings, SettingValue, TitleBars, TitleButton};
 
@@ -113,7 +113,7 @@ mod tests {
 
     #[test]
     fn windows_belong_to_the_launcher_that_started_them_unless_another_knows_them() {
-        let home = std::env::temp_dir().join(format!("app-terminator-names-{}", std::process::id()));
+        let home = std::env::temp_dir().join(format!("app-manager-names-{}", std::process::id()));
         let env = Env::at(&home);
         let folder = env.data.join("applications");
         std::fs::create_dir_all(&folder).unwrap();

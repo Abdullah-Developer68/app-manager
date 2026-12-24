@@ -11,7 +11,7 @@ use crate::{
     theme::{Desktop, Glass, SHADOW, WINDOW_RADIUS},
     ui::Picture,
 };
-use app_terminator_core::{App, env::Env, scan};
+use app_manager_core::{App, env::Env, scan};
 use async_channel::{Receiver, bounded};
 use gpui::{RenderImage, SvgRenderer};
 use std::{collections::HashMap, sync::Arc, thread};

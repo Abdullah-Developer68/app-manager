@@ -1,11 +1,11 @@
 //! The list of installed fonts, remembered between starts.
 //!
 //! GPUI's text library reads every font file on the computer before a window can open: a second or more when they are not in memory yet.
-//! What it takes from them is kept in `~/.cache/app-terminator/fonts.json` instead, for as long as the font folders have not changed,
+//! What it takes from them is kept in `~/.cache/app-manager/fonts.json` instead, for as long as the font folders have not changed,
 //! which is how the rest of the desktop does it too. The list itself is the same one, in the same order: the order decides which font
 //! wins when two are equally good.
 
-use app_terminator_core::{env::Env, side_by_side};
+use app_manager_core::{env::Env, side_by_side};
 use cosmic_text::{
     WeightAxes,
     fontdb::{Database, FaceInfo, ID, Language, Source, Stretch, Style, Weight},
@@ -62,7 +62,7 @@ struct Face {
 
 /// Puts the installed fonts into `db`, as [`Database::load_system_fonts`] would.
 pub fn load(db: &mut Database) -> WeightAxes {
-    load_from(db, roots, &Env::system().cache.join("app-terminator/fonts.json")).0
+    load_from(db, roots, &Env::system().cache.join("app-manager/fonts.json")).0
 }
 
 /// Also returns the thread that looks after the saved list.
@@ -305,7 +305,7 @@ mod tests {
     }
 
     fn folder(name: &str) -> PathBuf {
-        let folder = std::env::temp_dir().join(format!("app-terminator-fonts-{}-{name}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("app-manager-fonts-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&folder);
         fs::create_dir_all(folder.join("fonts")).unwrap();
         folder.canonicalize().unwrap()

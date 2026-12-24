@@ -1,11 +1,12 @@
 <img src="assets/icon.svg" width="72" height="72" alt="">
 
-# App Terminator
+# App Manager
 
-See every application installed on your computer, whatever it was installed with, delete the ones you do not want, and give those that
-look blurred or too large a display scale of their own.
+See every application installed on your computer, whatever it was installed with, keep them up to date, delete the ones you do not want,
+and give those that look blurred or too large a display scale of their own.
 
 * Lists Debian packages, Flatpaks, Snaps, AppImages and programs installed by hand, with their size and when they were updated.
+* [Updates](#updates) for a single application, or for everything on the computer at once.
 * A bin on every row. It asks first, and shows what else would go.
 * Two ways to delete: **App only**, or **App and its data**, where you tick which folders go.
 * Data, AppImages and hand-installed programs go to the Trash, so they can be brought back.
@@ -19,10 +20,26 @@ Written in Rust with [GPUI](https://www.gpui.rs), for Zorin OS and other Ubuntu-
 [Build the package](#build-it), then:
 
 ```sh
-sudo apt install ./dist/app-terminator_0.2.0_amd64.deb
+sudo apt install ./dist/app-manager_0.3.0_amd64.deb
 ```
 
-`app-terminator NAME` opens it with the question about that application already on screen. NAME is a package name, a Flatpak ID or the name in the menu.
+It was called App Terminator until version 0.2.0. The new package replaces the old one, and your settings and display scales come along.
+
+`app-manager NAME` opens it with the question about that application already on screen. NAME is a package name, a Flatpak ID or the name in the menu.
+
+## Updates
+
+The page *Updates* lists every application that has a newer version, with an **Update** button on each row. Below them are the parts of
+the system and what applications share; those come with **Update everything**. In the other lists, an arrow marks what can be updated.
+
+* It looks by itself shortly after it opens, at most every three hours. *Look again* also fetches new package lists first.
+* Debian packages and snaps ask for your password, once for all of them. Flatpaks need none.
+* Downloading can be stopped. Installing cannot, and goes on to its end if you close the window meanwhile.
+* No update removes a package. What would need that is held back, and so is what Ubuntu is still handing out in steps.
+* Settings files of the system that you changed stay as they are.
+* A Debian package that came from a downloaded file has no source to update from, and neither has one whose source was switched off, as
+  system upgrades do with those of others. The details of the application say so. Nor does anybody keep count of AppImages and what was
+  installed by hand. Get those from their website.
 
 ## A scale for one application
 
@@ -53,7 +70,7 @@ Good to know:
 | Up, Down | Move through the list |
 | Delete | Ask about the selected application |
 | Ctrl+F | Search |
-| F5 | Look again |
+| F5 | Look again. On the page *Updates*: look for updates |
 | Ctrl+, | Settings |
 | Esc | Close the dialog, clear the search, go back |
 
@@ -64,7 +81,7 @@ Good to know:
 ```sh
 sudo apt install build-essential dpkg-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libx11-xcb-dev libfontconfig-dev \
   libxcb-cursor-dev libxcb-composite0-dev libxcb-randr0-dev libxcb-res0-dev libxcb-xfixes0-dev libclang-dev
-packaging/build-deb.sh   # writes dist/app-terminator_VERSION_ARCH.deb
+packaging/build-deb.sh   # writes dist/app-manager_VERSION_ARCH.deb
 cargo test --workspace   # deletes nothing outside its own temporary folders
 ```
 
@@ -72,22 +89,25 @@ cargo test --workspace   # deletes nothing outside its own temporary folders
 
 | Part | Does |
 |---|---|
-| `crates/core` | Finds applications and their data, works out what a removal takes along, carries it out. No window. |
+| `crates/core` | Finds applications, their data and their updates, works out what a removal takes along, carries it out. No window. |
 | `crates/app` | The window. |
-| `crates/helper` | Installed as `/usr/libexec/app-terminator-helper`. The only part that runs as root, through `pkexec`. It asks apt again what would go, and stops if that is not exactly what you agreed to, or if the system needs it. |
-| `crates/scale` | Installed as `/usr/libexec/app-terminator-scale`. Starts an application at its own scale, and stays until it closes. |
+| `crates/helper` | Installed as `/usr/libexec/app-manager-helper`. The only part that runs as root, through `pkexec`. Before a removal it asks apt again what would go, and stops if that is not exactly what you agreed to, or if the system needs it. It also installs updates of packages and snaps, and fetches package lists. |
+| `crates/scale` | Installed as `/usr/libexec/app-manager-scale`. Starts an application at its own scale, and stays until it closes. |
 | `vendor/xwayland-satellite` | The display layer, with [changes](vendor/xwayland-satellite/CHANGES.md): one application at a fixed scale, each of its pixels one of the screen's, with title bars like those of the desktop. |
 | `vendor/cosmic-text` | GPUI's text library with [one change](vendor/cosmic-text/CHANGES.md): it takes the list of installed fonts from the app. |
 
 What makes it open fast:
 
-- The list of installed fonts is kept in `~/.cache/app-terminator/fonts.json` until a font folder changes ([`fonts.rs`](crates/app/src/fonts.rs)). Reading every font file took most of a cold start. The file can be deleted at any time.
+- The list of installed fonts is kept in `~/.cache/app-manager/fonts.json` until a font folder changes ([`fonts.rs`](crates/app/src/fonts.rs)). Reading every font file took most of a cold start. The file can be deleted at any time.
 - The applications, their icons and the glass are prepared while the graphics are being set up ([`early.rs`](crates/app/src/early.rs)).
 - dpkg's and apt's own files are read directly instead of asking `dpkg-query` and `apt-mark`. A test compares the answers. Whatever decides about a removal still asks the commands.
 
-A display scale is kept in the application's launcher and nowhere else: its command is led by `~/.local/share/app-terminator/scaled`. The
+A display scale is kept in the application's launcher and nowhere else: its command is led by `~/.local/share/app-manager/scaled`. The
 launcher of a package is copied to `~/.local/share/applications` for that; the copy follows updates of the original, and goes when you go
-back to *As screen* or delete the application. If App Terminator is removed, the launchers start their applications as usual.
+back to *As screen* or delete the application. If App Manager is removed, the launchers start their applications as usual.
+
+What is new is asked of `apt-get`, `flatpak` and snapd, and kept in `~/.cache/app-manager/updates.json` until one of them changes something.
+`cargo run -p app-manager-core --example updates` prints it.
 
 Data is matched by name. A folder is ticked for you only if the name is a clear match and no other application uses it. Everything else is shown unticked.
 

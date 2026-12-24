@@ -11,7 +11,16 @@ use crate::{
     theme::{DETAILS, Desktop, Glass, PANEL_RADIUS, Palette, RADIUS, ROW, SHADOW, SIDEBAR, TOOLBAR, TOP_BAR, WINDOW_RADIUS},
     ui::{self, Picture, app_icon, bar, icon, icon_button, spinner, tip},
 };
-use app_terminator_core::{App, Source, env::Env, human_size, plan::Plan, remove, remove::Progress, scale, scan};
+use app_manager_core::{
+    App, Source,
+    env::Env,
+    human_size,
+    plan::Plan,
+    remove,
+    run::{Failure, Progress, Stop},
+    running, scale, scan,
+    update::{self, Found, Offer},
+};
 use gpui::{
     AnyElement, BoxShadow, Context, CursorStyle, Decorations, Entity, FocusHandle, Focusable as _, FontWeight, HitboxBehavior, MouseButton, Orientation,
     Pixels, Point, RenderImage, ResizeEdge, Role, ScrollStrategy, SharedString, Size, SvgRenderer, Task, UniformListScrollHandle, Window, WindowAppearance,
@@ -24,23 +33,56 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-actions!(terminator, [Previous, Next, DeleteSelected, Search, Refresh, OpenSettings, Back, FocusNext, FocusPrevious, Quit]);
+actions!(manager, [Previous, Next, DeleteSelected, Search, Refresh, OpenSettings, Back, FocusNext, FocusPrevious, Quit]);
 
-/// A removal that is waiting or under way.
+/// A removal or an update that is waiting or under way.
 pub struct Job {
-    step: SharedString,
-    percent: Option<f32>,
+    pub step: SharedString,
+    pub percent: Option<f32>,
+    /// It is an update, not a removal.
+    pub updates: bool,
+    /// Breaks it off, while that is possible.
+    stop: Option<Stop>,
+    can_stop: bool,
 }
 
-type Work = (App, Plan, Option<Vec<PathBuf>>);
+pub enum Work {
+    /// With the data that goes too, or `None` to keep all of it.
+    Delete(App, Plan, Option<Vec<PathBuf>>),
+    Update(App),
+    UpdateAll,
+}
+
+/// The key of [`Work::UpdateAll`] among the jobs, where the others have that of their application.
+pub const EVERYTHING: &str = "everything";
+
+impl Work {
+    fn key(&self) -> &str {
+        match self {
+            Work::Delete(app, ..) | Work::Update(app) => &app.key,
+            Work::UpdateAll => EVERYTHING,
+        }
+    }
+}
+
+enum Done {
+    Deleted(remove::Done),
+    Updated {
+        /// The application was open meanwhile, and still is the old one.
+        open: bool,
+    },
+}
 
 /// The size the window opens with.
 pub const WINDOW_SIZE: (u32, u32) = (1120, 740);
 
+/// The step of a job whose turn has not come.
+const WAITING: &str = "Waiting";
+
 /// Icons are drawn at this size: the largest one shown, for a screen at twice the scale.
 const ICON_PIXELS: u32 = 112;
 
-pub struct Terminator {
+pub struct Manager {
     pub env: Env,
     pub prefs: Prefs,
     desktop: Desktop,
@@ -64,6 +106,19 @@ pub struct Terminator {
     pub jobs: HashMap<String, Job>,
     waiting: VecDeque<Work>,
     working: bool,
+    /// The window was closed while something was under way. It is only put away until that has ended.
+    close_when_done: bool,
+    window: gpui::AnyWindowHandle,
+    /// What can be updated, by source.
+    pub found: Found,
+    /// The updates that belong to no application, and the places in there of the rows shown.
+    pub parts: Vec<Offer>,
+    pub part_rows: Vec<usize>,
+    /// The sources that are being asked what is new. One at a time each: the value is there when it has to be asked again after that, and
+    /// says whether with new package lists.
+    pub asking: HashMap<Source, Option<bool>>,
+    /// The computer has to be restarted for an update to count.
+    pub restart: bool,
     pub notices: Vec<Notice>,
     pub next_notice: usize,
     /// The application named on the command line, asked about once the list is there.
@@ -80,7 +135,7 @@ pub struct Terminator {
     told_dark: bool,
 }
 
-impl Terminator {
+impl Manager {
     pub fn new(env: Env, prefs: Prefs, ask_first: Option<String>, mut early: Early, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let desktop = early.desktop.take().and_then(|d| d.recv_blocking().ok()).unwrap_or_else(Desktop::read);
         let told_dark = is_dark(window.appearance());
@@ -99,6 +154,20 @@ impl Terminator {
         .detach();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        // A button that was pressed may be gone the next moment, and the keyboard would go with it.
+        cx.on_focus_lost(window, |this: &mut Self, window, cx| {
+            let place = this.dialog.as_ref().map_or(&this.focus, |d| &d.focus).clone();
+            window.focus(&place, cx);
+        })
+        .detach();
+        let closing = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| closing.update(cx, |this, _| this.may_close(window)).unwrap_or(true));
+        cx.observe_window_activation(window, |this, window, _| {
+            // (somebody got it back)
+            this.close_when_done &= !window.is_window_active();
+        })
+        .detach();
+        let found = update::load(&env);
         let mut this = Self {
             env,
             prefs,
@@ -120,6 +189,13 @@ impl Terminator {
             jobs: HashMap::new(),
             waiting: VecDeque::new(),
             working: false,
+            close_when_done: false,
+            window: window.window_handle(),
+            found,
+            parts: Vec::new(),
+            part_rows: Vec::new(),
+            asking: HashMap::new(),
+            restart: update::restart_needed(),
             notices: Vec::new(),
             next_notice: 0,
             ask_first,
@@ -139,6 +215,7 @@ impl Terminator {
             None => this.rescan(window, cx),
         }
         this.refresh_scales(cx);
+        this.look_for_updates_soon(cx);
         this
     }
 
@@ -200,7 +277,8 @@ impl Terminator {
         cx.notify();
     }
 
-    fn show_apps(&mut self, apps: Vec<App>, cx: &mut Context<Self>) {
+    fn show_apps(&mut self, mut apps: Vec<App>, cx: &mut Context<Self>) {
+        update::mark(&mut apps, &self.found);
         (self.apps, self.loading, self.early.apps) = (Arc::new(apps), false, None);
         self.load_icons(cx);
         if self.selected.as_ref().is_some_and(|key| !self.apps.iter().any(|a| a.key == *key)) {
@@ -248,6 +326,11 @@ impl Terminator {
     pub fn update_rows(&mut self, cx: &mut Context<Self>) {
         let query = self.search.read(cx).text().to_owned();
         self.rows = list::visible(&self.apps, self.filter, &query, self.sort);
+        // (without the applications there is no telling what belongs to none of them)
+        self.parts = if self.apps.is_empty() { Vec::new() } else { update::parts(&self.apps, &self.found) };
+        let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        let fits = |offer: &Offer| words.iter().all(|w| offer.name.to_lowercase().contains(w.as_str()));
+        self.part_rows = (0..self.parts.len()).filter(|i| fits(&self.parts[*i])).collect();
         cx.notify();
     }
 
@@ -322,10 +405,41 @@ impl Terminator {
         cx.notify();
     }
 
-    /// Queues a confirmed removal. They run one after the other: apt allows no more.
-    pub fn start(&mut self, app: App, plan: Plan, data: Option<Vec<PathBuf>>, cx: &mut Context<Self>) {
-        self.jobs.insert(app.key.clone(), Job { step: "Waiting".into(), percent: None });
-        self.waiting.push_back((app, plan, data));
+    /// Whether the window may close now. While something is being installed or deleted it is put away instead, and closes when that is done.
+    fn may_close(&mut self, window: &mut Window) -> bool {
+        if self.working {
+            self.close_when_done = true;
+            window.minimize_window();
+        }
+        !self.working
+    }
+
+    fn close(&mut self, window: &mut Window) {
+        if self.may_close(window) {
+            window.remove_window();
+        }
+    }
+
+    /// F5 and the button: looks again for what the page shows.
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.filter == Filter::Updates && !self.on_settings {
+            if self.asking.is_empty() {
+                // (an update that is running gets the package lists itself, and has them locked)
+                self.look_for_updates(update::SOURCES.into(), !self.working, cx);
+            }
+        } else {
+            self.rescan(window, cx);
+        }
+    }
+
+    /// Queues a confirmed removal or an update. They run one after the other: apt allows no more.
+    pub fn enqueue(&mut self, work: Work, cx: &mut Context<Self>) {
+        if self.jobs.contains_key(work.key()) {
+            return;
+        }
+        let updates = !matches!(work, Work::Delete(..));
+        self.jobs.insert(work.key().into(), Job { step: WAITING.into(), percent: None, updates, stop: None, can_stop: false });
+        self.waiting.push_back(work);
         self.work(cx);
         cx.notify();
     }
@@ -334,28 +448,37 @@ impl Terminator {
         if self.working {
             return;
         }
-        let Some((app, plan, data)) = self.waiting.pop_front() else { return };
+        let Some(work) = self.waiting.pop_front() else { return };
         self.working = true;
         let (send, receive) = async_channel::unbounded();
-        let (env, job) = (self.env.clone(), app.clone());
+        let (env, found, stop, key) = (self.env.clone(), self.found.clone(), Stop::default(), work.key().to_owned());
+        if let Some(job) = self.jobs.get_mut(&key).filter(|job| job.updates) {
+            job.stop = Some(stop.clone());
+        }
         // Its own thread: this waits for a password, which can take as long as it likes.
         std::thread::spawn(move || {
-            let result = remove::remove(&job, &plan, data.as_deref(), &env, &mut |p| drop(send.send_blocking(Ok(p))));
-            let _ = send.send_blocking(Err(result));
+            let mut progress = |p| drop(send.send_blocking(Ok(p)));
+            let result = match &work {
+                Work::Delete(app, plan, data) => remove::remove(app, plan, data.as_deref(), &env, &mut progress).map(Done::Deleted),
+                Work::Update(app) => update::update(app, &env, &stop, &mut progress).map(|()| Done::Updated { open: running::is_running(app) }),
+                Work::UpdateAll => update::update_everything(&found, &stop, &mut progress).map(|()| Done::Updated { open: false }),
+            };
+            let _ = send.send_blocking(Err((work, result)));
         });
         cx.spawn(async move |this, cx| {
             while let Ok(message) = receive.recv().await {
                 let _ = this.update(cx, |this, cx| {
                     match message {
                         Ok(progress) => {
-                            if let Some(job) = this.jobs.get_mut(&app.key) {
+                            if let Some(job) = this.jobs.get_mut(&key) {
                                 match progress {
-                                    Progress::Step(step) => *job = Job { step: step.into(), percent: None },
-                                    Progress::Percent(percent) => job.percent = Some(percent),
+                                    Progress::Step { text, can_stop } => (job.step, job.percent, job.can_stop) = (text.into(), None, can_stop),
+                                    // (what still comes after it was stopped is of no interest)
+                                    Progress::Percent(percent) => job.percent = (!job.stop.as_ref().is_some_and(Stop::asked)).then_some(percent),
                                 }
                             }
                         }
-                        Err(result) => this.finished(&app, result, cx),
+                        Err((work, result)) => this.finished(&work, result, cx),
                     }
                     cx.notify();
                 });
@@ -364,11 +487,67 @@ impl Terminator {
         .detach();
     }
 
-    fn finished(&mut self, app: &App, result: Result<remove::Done, remove::Failure>, cx: &mut Context<Self>) {
-        self.jobs.remove(&app.key);
+    fn finished(&mut self, work: &Work, result: Result<Done, Failure>, cx: &mut Context<Self>) {
+        self.jobs.remove(work.key());
         self.working = false;
+        let failed = matches!(result, Err(Failure::Failed(_)));
+        match work {
+            Work::Delete(app, ..) => self.deleted(app, result, cx),
+            Work::Update(app) => self.updated(Some(app), result, cx),
+            Work::UpdateAll => self.updated(None, result, cx),
+        }
+        if self.close_when_done && (failed || self.waiting.is_empty()) {
+            // Something went wrong: that has to be read before the window goes.
+            self.close_when_done = false;
+            let window = self.window;
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, _| if failed { window.activate_window() } else { window.remove_window() });
+            });
+        }
+        if self.waiting.is_empty() {
+            self.rescan_quietly(cx);
+        } else {
+            self.work(cx);
+        }
+    }
+
+    /// After an update of `app`, or of everything.
+    fn updated(&mut self, app: Option<&App>, result: Result<Done, Failure>, cx: &mut Context<Self>) {
+        let sources: Vec<Source> = match app {
+            Some(app) => vec![app.source],
+            None => self.found.iter().filter(|(_, c)| !c.offers.is_empty()).map(|(source, _)| *source).collect(),
+        };
+        let count = self.offers().count();
+        self.restart = update::restart_needed();
+        let restart = if self.restart { "Restart the computer to finish. " } else { "" };
+        let failed = app.map_or_else(|| "Not everything was updated".to_owned(), |app| format!("{} was not updated", app.name));
+        let refused = if app.is_some() { failed.clone() } else { "Nothing was updated".into() };
         match result {
             Ok(done) => {
+                let open = matches!(done, Done::Updated { open: true });
+                let again = if open { "It is open: close it and start it again to get the new version." } else { "" };
+                let title = match app {
+                    Some(app) => format!("{} was updated", app.name),
+                    None if count == 1 => "1 update was installed".into(),
+                    None => format!("{count} updates were installed"),
+                };
+                self.forget_offers(|offer| app.is_none_or(|app| offer.key == app.key), cx);
+                self.notify_user(title, format!("{restart}{again}").trim().to_owned(), false, false, cx);
+            }
+            Err(Failure::NotAllowed) => self.notify_user(refused, "The password prompt was closed. Nothing has changed.".into(), true, false, cx),
+            Err(Failure::Stopped) => {
+                let text = if app.is_some() { "Nothing has changed." } else { "What was finished before that stays updated." };
+                self.notify_user("The update was stopped".into(), text.into(), false, false, cx);
+            }
+            Err(Failure::Failed(reason)) => self.notify_user(failed, reason, true, false, cx),
+        }
+        self.look_for_updates(sources, false, cx);
+    }
+
+    fn deleted(&mut self, app: &App, result: Result<Done, Failure>, cx: &mut Context<Self>) {
+        match result {
+            Ok(Done::Updated { .. }) => {}
+            Ok(Done::Deleted(done)) => {
                 // Gone from the list at once; the scan that follows confirms it.
                 let left: Vec<App> = self.apps.iter().filter(|a| a.key != app.key).cloned().collect();
                 self.apps = Arc::new(left);
@@ -383,15 +562,10 @@ impl Terminator {
                 let by_hand = matches!(app.source, Source::Manual | Source::AppImage);
                 self.notify_user(format!("{} was deleted", app.name), text, !done.kept.is_empty(), done.trashed > 0 || by_hand, cx);
             }
-            Err(remove::Failure::NotAllowed) => {
+            Err(Failure::NotAllowed | Failure::Stopped) => {
                 self.notify_user(format!("{} was not deleted", app.name), "The password prompt was closed. Nothing has changed.".into(), true, false, cx);
             }
-            Err(remove::Failure::Failed(reason)) => self.notify_user(format!("{} was not deleted", app.name), reason, true, false, cx),
-        }
-        if self.waiting.is_empty() {
-            self.rescan_quietly(cx);
-        } else {
-            self.work(cx);
+            Err(Failure::Failed(reason)) => self.notify_user(format!("{} was not deleted", app.name), reason, true, false, cx),
         }
     }
 
@@ -413,10 +587,11 @@ impl Terminator {
         let env = self.env.clone();
         let found = cx.background_spawn(async move { scan::scan(&env) });
         cx.spawn(async move |this, cx| {
-            let apps = found.await;
+            let mut apps = found.await;
             let _ = this.update(cx, |this, cx| {
                 // (a removal that began meanwhile makes this list old; its own scan is on the way)
                 if !this.working && this.scan == scan {
+                    update::mark(&mut apps, &this.found);
                     this.apps = Arc::new(apps);
                     this.update_rows(cx);
                 }
@@ -499,7 +674,7 @@ fn is_dark(appearance: WindowAppearance) -> bool {
     matches!(appearance, WindowAppearance::Dark | WindowAppearance::VibrantDark)
 }
 
-fn source_icon(source: Source) -> &'static str {
+pub fn source_icon(source: Source) -> &'static str {
     match source {
         Source::Debian => "package",
         Source::Flatpak => "layers",
@@ -509,11 +684,11 @@ fn source_icon(source: Source) -> &'static str {
     }
 }
 
-fn now() -> u64 {
+pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-impl Render for Terminator {
+impl Render for Manager {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::new(self.prefs.appearance, self.prefs.glass, &self.desktop, self.system_is_dark(window));
         self.search.update(cx, |s, _| s.set_palette(p));
@@ -566,7 +741,7 @@ impl Render for Terminator {
                                     .child(div().flex_1().min_w_0().h_full().child(content))
                                     .when(details, |d| d.child(self.render_details(&p, cx))),
                             )
-                            .when(!self.on_settings || !self.jobs.is_empty(), |d| d.child(self.render_status(&p))),
+                            .when(!self.on_settings || !self.jobs.is_empty(), |d| d.child(self.render_status(&p, cx))),
                     ),
                 ),
             )
@@ -595,7 +770,8 @@ impl Render for Terminator {
             .on_action(cx.listener(|this, _: &Previous, _, cx| this.step(-1, cx)))
             .on_action(cx.listener(|this, _: &Next, _, cx| this.step(1, cx)))
             .on_action(cx.listener(|this, _: &DeleteSelected, w, cx| this.delete_selected(w, cx)))
-            .on_action(cx.listener(|this, _: &Refresh, w, cx| this.rescan(w, cx)))
+            .on_action(cx.listener(|this, _: &Refresh, w, cx| this.refresh(w, cx)))
+            .on_action(cx.listener(|this, _: &Quit, w, _| this.close(w)))
             .on_action(cx.listener(|this, _: &Back, w, cx| this.back(w, cx)))
             .on_action(cx.listener(|this, _: &Search, w, cx| {
                 if this.dialog.is_none() {
@@ -614,9 +790,10 @@ impl Render for Terminator {
     }
 }
 
-impl Terminator {
+impl Manager {
     fn render_top_bar(&self, p: &Palette, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let p = *p;
+        let this = cx.entity().downgrade();
         let layout = cx.button_layout().unwrap_or_else(WindowButtonLayout::linux_default);
         let maximized = window.is_maximized();
         let controls = |side: &[Option<WindowButton>]| {
@@ -630,13 +807,13 @@ impl Terminator {
                         WindowButton::Maximize => ("maximize", "square", "Maximize"),
                         WindowButton::Close => ("close", "x", "Close"),
                     };
-                    let b = *b;
+                    let (b, this) = (*b, this.clone());
                     icon_button(id, picture, label, &p)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, window, _| match b {
+                        .on_click(move |_, window, cx| match b {
                             WindowButton::Minimize => window.minimize_window(),
                             WindowButton::Maximize => window.zoom_window(),
-                            WindowButton::Close => window.remove_window(),
+                            WindowButton::Close => drop(this.update(cx, |this, _| this.close(window))),
                         })
                         .into_any_element()
                 })
@@ -665,7 +842,7 @@ impl Terminator {
                     .gap(px(10.))
                     .child(controls(&layout.left))
                     .child(img("logo.svg").size(px(22.)).flex_none())
-                    .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("App Terminator")),
+                    .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("App Manager")),
             )
             .child(
                 div()
@@ -736,6 +913,10 @@ impl Terminator {
             item(id, picture, filter.title(), on, (!self.first_look()).then(|| count(filter)))
                 .on_click(cx.listener(move |this, _, _, cx| this.show(filter, cx)))
         };
+        let on = self.filter == Filter::Updates && !self.on_settings;
+        let known = !self.first_look() && !self.found.is_empty();
+        let updates = item("updates", "update", Filter::Updates.title(), on, known.then(|| self.offers().count()))
+            .on_click(cx.listener(|this, _, _, cx| this.show(Filter::Updates, cx)));
         let sources = Source::ALL.map(|s| link(s.label(), source_icon(s), Filter::From(s), cx));
         div()
             .id("sidebar")
@@ -748,7 +929,7 @@ impl Terminator {
             .pb(px(10.))
             .flex()
             .flex_col()
-            .child(link("all", "grid", Filter::All, cx))
+            .child(div().flex().flex_col().gap(px(2.)).child(link("all", "grid", Filter::All, cx)).child(updates))
             .child(section("Installed from"))
             .child(div().flex().flex_col().gap(px(2.)).children(sources))
             .child(section("Without a window"))
@@ -767,10 +948,12 @@ impl Terminator {
     fn render_toolbar(&self, roomy: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let p = *p;
         let title = if self.on_settings { "Settings" } else { self.filter.title() };
-        let refresh = if self.loading {
+        let updates = self.filter == Filter::Updates;
+        let (looking, again) = if updates { (!self.asking.is_empty(), "Look for updates (F5)") } else { (self.loading, "Look again (F5)") };
+        let refresh = if looking {
             div().size(px(32.)).flex().items_center().justify_center().child(spinner("loading", 16., p.text_2)).into_any_element()
         } else {
-            icon_button("refresh", "refresh", "Look again (F5)", &p).on_click(cx.listener(|this, _, w, cx| this.rescan(w, cx))).into_any_element()
+            icon_button("refresh", "refresh", again, &p).on_click(cx.listener(|this, _, w, cx| this.refresh(w, cx))).into_any_element()
         };
         let shown = self.prefs.details;
         div()
@@ -785,7 +968,7 @@ impl Terminator {
             .border_color(p.divider)
             .child(div().flex_1().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(title))
             .when(!self.on_settings, |d| {
-                d.child(refresh).when(roomy, |d| {
+                d.when(updates, |d| d.child(self.render_update_everything(&p, cx))).child(refresh).when(roomy, |d| {
                     d.child(
                         icon_button("details", "panel-right", if shown { "Hide details" } else { "Show details" }, &p)
                             .when(shown, |b| b.bg(p.pressed))
@@ -798,8 +981,11 @@ impl Terminator {
 
     fn render_list(&self, p: &Palette, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let p = *p;
-        if self.rows.is_empty() {
+        if self.rows.is_empty() && (self.filter != Filter::Updates || self.part_rows.is_empty()) {
             return self.render_empty(&p, cx);
+        }
+        if self.filter == Filter::Updates {
+            return self.render_updates(&p, window, cx);
         }
         if self.filter == Filter::Scaled {
             return self.render_scaled(&p, window, cx);
@@ -839,7 +1025,7 @@ impl Terminator {
             .when(wide, |d| d.child(head("by-source", "From", Column::Source, cx).w(px(92.)).flex_none()))
             .child(head("by-size", "Size", Column::Size, cx).w(px(84.)).flex_none().justify_end())
             .child(head("by-date", "Updated", Column::Changed, cx).w(px(112.)).flex_none().pl(px(20.)))
-            .child(div().w(px(36.)).flex_none());
+            .child(div().w(if self.any_newer() { px(68.) } else { px(36.) }).flex_none());
         let now = now();
         let rows = uniform_list(
             "apps",
@@ -911,6 +1097,7 @@ impl Terminator {
                 .child(icon("trash", 16., p.text_3).group_hover(group, move |s| s.text_color(p.danger)))
                 .into_any_element()
         };
+        let arrow = self.any_newer().then(|| div().size(px(32.)).flex_none().children(self.render_update_arrow(row, app, &p, cx)));
         div()
             .px(px(6.))
             .h(ROW)
@@ -956,9 +1143,15 @@ impl Terminator {
                             .child(app.size.map(human_size).unwrap_or_else(|| "–".into())),
                     )
                     .child(div().w(px(112.)).flex_none().pl(px(20.)).text_size(px(12.)).text_color(p.text_2).child(list::when(app.changed, now)))
+                    .children(arrow)
                     .child(div().w(px(36.)).flex_none().flex().justify_end().child(end)),
             )
             .into_any_element()
+    }
+
+    /// Whether the list needs room for the arrows of those that can be updated.
+    fn any_newer(&self) -> bool {
+        self.apps.iter().any(|a| a.update.is_some())
     }
 
     pub fn render_scrollbar(&self, p: &Palette) -> AnyElement {
@@ -998,6 +1191,8 @@ impl Terminator {
                 format!("Nothing found for “{query}”"),
                 if self.filter == Filter::All { "Try part of the name.".into() } else { format!("Only “{}” was searched.", self.filter.title()) },
             )
+        } else if self.filter == Filter::Updates {
+            self.no_updates()
         } else if self.filter == Filter::Scaled {
             let text = "They all follow the screen. Select an app to give it another scale in the panel on the right.".to_owned();
             (Some("scaling"), "No app has its own scale".to_owned(), text)
@@ -1017,6 +1212,10 @@ impl Terminator {
             })
             .child(div().pt(px(4.)).text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(title))
             .child(div().text_size(px(12.)).text_color(p.text_2).child(text))
+            .when(query.is_empty() && self.filter == Filter::Updates && self.asking.is_empty() && !self.loading, |d| {
+                let again = ui::button("look-again", "Look again", ui::Kind::Plain, true, p);
+                d.child(div().pt(px(8.)).child(again.on_click(cx.listener(|this, _, w, cx| this.refresh(w, cx)))))
+            })
             .when(!self.loading && query.is_empty() && self.filter == Filter::Scaled, |d| {
                 d.child(div().pt(px(8.)).child(ui::button("choose-app", "Choose an app", ui::Kind::Plain, true, p).on_click(cx.listener(|this, _, w, cx| {
                     this.change_prefs(|prefs| prefs.details = true, w, cx);
@@ -1030,7 +1229,10 @@ impl Terminator {
         let p = *p;
         let pane =
             div().id("details-pane").w(DETAILS).flex_none().h_full().overflow_y_scroll().border_l_1().border_color(p.divider).p(px(18.)).flex().flex_col();
-        let Some(app) = self.selected_app().cloned() else { return pane.child(self.render_overview(&p)).into_any_element() };
+        let Some(app) = self.selected_app().cloned() else {
+            let overview = if self.filter == Filter::Updates { self.render_update_overview(&p) } else { self.render_overview(&p) };
+            return pane.child(overview).into_any_element();
+        };
         let fact = |label: &'static str, value: String| {
             div()
                 .flex()
@@ -1041,8 +1243,8 @@ impl Terminator {
                 .child(div().flex_1().min_w_0().text_color(p.text).child(value))
         };
         let place = match &app.handle {
-            app_terminator_core::Handle::AppImage { file } => Some(file.clone()),
-            app_terminator_core::Handle::Manual { files } => files.first().or(app.launchers.first()).cloned(),
+            app_manager_core::Handle::AppImage { file } => Some(file.clone()),
+            app_manager_core::Handle::Manual { files } => files.first().or(app.launchers.first()).cloned(),
             _ => app.programs.first().cloned(),
         };
         let id = match app.source {
@@ -1082,6 +1284,7 @@ impl Terminator {
                     .child(fact("Updated", list::when(app.changed, now())))
                     .children(place.as_ref().map(|path| fact("Location", self.env.tilde(path)))),
             )
+            .child(self.render_update(&app, &p, cx))
             .when(app.scalable, |d| d.child(self.render_scale(&app, &p, cx)))
             .children(app.locked.clone().or(app.note.clone()).map(|text| {
                 let picture = if app.locked.is_some() { "lock" } else { "info" };
@@ -1139,15 +1342,17 @@ impl Terminator {
             .into_any_element()
     }
 
-    fn render_status(&self, p: &Palette) -> AnyElement {
+    fn render_status(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let size: u64 = self.rows.iter().filter_map(|i| self.apps[*i].size).sum();
         let count = self.rows.len();
         let left = if self.on_settings || self.first_look() {
             String::new()
+        } else if self.filter == Filter::Updates {
+            self.updates_in_short()
         } else {
             format!("{count} {} · {}", if count == 1 { "app" } else { "apps" }, human_size(size))
         };
-        let job = self.jobs.values().find(|j| j.step.as_ref() != "Waiting");
+        let job = self.jobs.iter().find(|(_, j)| j.step.as_ref() != WAITING);
         let waiting = self.waiting.len();
         div()
             .id("status")
@@ -1162,9 +1367,10 @@ impl Terminator {
             .border_color(p.divider)
             .text_size(px(12.))
             .text_color(p.text_2)
-            .child(div().flex_1().child(left))
+            .child(div().flex_1().min_w_0().truncate().child(left))
             .when(self.filter == Filter::Scaled && !self.on_settings && count > 0, |d| d.child(self.render_when_it_counts(p)))
-            .children(job.map(|job| {
+            .children(job.map(|(key, job)| {
+                let key = key.clone();
                 div()
                     .flex()
                     .items_center()
@@ -1172,6 +1378,15 @@ impl Terminator {
                     .child(div().text_color(p.text).child(job.step.clone()))
                     .children(job.percent.map(|percent| div().w(px(120.)).child(bar(percent / 100., px(4.), p.accent, p))))
                     .children(job.percent.map(|percent| format!("{percent:.0} %")))
+                    .children(job.stop.clone().filter(|stop| job.can_stop && !stop.asked()).map(|stop| {
+                        icon_button("stop", "x", "Stop", p).size(px(24.)).on_click(cx.listener(move |this, _, _, cx| {
+                            stop.ask();
+                            if let Some(job) = this.jobs.get_mut(&key) {
+                                (job.step, job.percent) = ("Stopping".into(), None);
+                            }
+                            cx.notify();
+                        }))
+                    }))
                     .when(waiting > 0, |d| d.child(format!("{waiting} more")))
             }))
             .into_any_element()

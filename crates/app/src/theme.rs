@@ -1,6 +1,6 @@
 //! Colours and measures. `docs/DESIGN.md` says what each is for.
 
-use app_terminator_core::scan::settings;
+use app_manager_core::scan::settings;
 use gpui::{Hsla, Pixels, SharedString, px, rgb};
 use serde::{Deserialize, Serialize};
 

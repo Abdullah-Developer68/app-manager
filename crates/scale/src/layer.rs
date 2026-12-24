@@ -5,7 +5,7 @@
 
 use crate::{family::with_signals, looks};
 use anyhow::{Result, bail};
-use app_terminator_core::scale::Scale;
+use app_manager_core::scale::Scale;
 use std::{
     cell::RefCell,
     ffi::OsString,

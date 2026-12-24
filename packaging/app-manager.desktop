@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=App Manager
+GenericName=Software Manager
+Comment=See, update and delete every installed app, and give apps a display scale of their own
+Exec=app-manager
+Icon=app-manager
+Terminal=false
+Categories=System;PackageManager;
+Keywords=update;upgrade;uninstall;remove;delete;terminator;apps;programs;packages;deb;flatpak;snap;appimage;scale;scaling;zoom;hidpi;
+StartupNotify=true
+StartupWMClass=app-manager
