@@ -25,7 +25,7 @@ install -Dm644 vendor/cosmic-text/LICENSE-MIT "$root/usr/share/doc/app-manager/L
 doc=$root/usr/share/doc/app-manager/LICENSE.xwayland-satellite
 {
     echo "app-manager-scale contains xwayland-satellite, by Shawn Wallace and contributors, with changes. Its source is at"
-    echo "https://github.com/Abdullah-Developer68/app-terminator/tree/main/vendor/xwayland-satellite"
+    echo "https://github.com/Abdullah-Developer68/app-manager/tree/main/vendor/xwayland-satellite"
     echo
     cat vendor/xwayland-satellite/LICENSE
 } > "$doc"
