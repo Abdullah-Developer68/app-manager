@@ -3,6 +3,7 @@
 use crate::{
     env::Env,
     scale::{self, Scale},
+    side_by_side,
 };
 use std::{
     collections::HashSet,
@@ -46,12 +47,17 @@ pub fn parse(path: &Path, text: &str, locale: &str) -> Option<Launcher> {
             continue;
         }
         let Some((key, value)) = line.split_once('=') else { continue };
-        let (key, value) = (key.trim(), unescape(value.trim()));
+        let key = key.trim();
         let (base, tag) = match key.split_once('[') {
             Some((base, tag)) => (base, tag.trim_end_matches(']')),
             None => (key, ""),
         };
         let rank = locale_rank(tag, locale);
+        // (most of a launcher is its name in other languages)
+        if rank == 0 {
+            continue;
+        }
+        let value = unescape(value.trim());
         match base {
             "Name" if rank > name_rank => (out.name, name_rank) = (value, rank),
             "Comment" if rank > comment_rank => (out.comment, comment_rank) = (value, rank),
@@ -165,15 +171,10 @@ impl Launcher {
 pub fn collect(env: &Env) -> (Vec<Launcher>, Vec<Launcher>) {
     let locale = ["LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(|v| std::env::var(v).ok().filter(|v| !v.is_empty()));
     let locale = locale.unwrap_or_default();
-    let (mut shown, mut shadowed, mut seen) = (Vec::new(), Vec::new(), HashSet::new());
-    for dir in &env.data_dirs {
-        for path in files(&dir.join("applications")) {
-            let Ok(text) = std::fs::read_to_string(&path) else { continue };
-            let Some(launcher) = parse(&path, &text, &locale) else { continue };
-            if seen.insert(launcher.id.clone()) { shown.push(launcher) } else { shadowed.push(launcher) }
-        }
-    }
-    (shown, shadowed)
+    let paths: Vec<PathBuf> = env.data_dirs.iter().flat_map(|dir| files(&dir.join("applications"))).collect();
+    let read = side_by_side(&paths, |path| parse(path, &std::fs::read_to_string(path).ok()?, &locale));
+    let mut seen = HashSet::new();
+    read.into_iter().flatten().partition(|launcher| seen.insert(launcher.id.clone()))
 }
 
 /// The launchers in a folder and those below it.

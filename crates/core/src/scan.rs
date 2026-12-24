@@ -6,7 +6,9 @@ use crate::{
     env::Env,
     flatpak,
     icons::Icons,
-    leftovers, snap,
+    installed::{self, Files, Installed},
+    kept::{State, kept},
+    leftovers, side_by_side, snap,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -18,38 +20,85 @@ const RUNNERS: &[&str] =
     &["sh", "bash", "dash", "python", "python3", "perl", "node", "java", "gjs", "wine", "electron", "xdg-open", "gtk-launch", "gio", "pkexec", "sudo"];
 
 pub fn scan(env: &Env) -> Vec<App> {
-    // Everything slow happens at once: programs to wait for, and folders and one long file to read.
-    let (flatpaks, snaps, images, db, icons, (shown, shadowed), initial) = std::thread::scope(|s| {
-        let flatpaks = s.spawn(flatpak::list);
-        let snaps = s.spawn(snap::list);
+    scan_with(env, || settings(env, "org.gnome.desktop.interface").remove("icon-theme").unwrap_or_default())
+}
+
+/// The same, for somebody who knows the desktop's icon theme.
+pub fn scan_with(env: &Env, icon_theme: impl FnOnce() -> String + Send) -> Vec<App> {
+    // Everything slow happens at once: programs to wait for, and folders and long files to read.
+    std::thread::scope(|s| {
+        let flatpaks = s.spawn(|| flatpak::list(env));
+        let snaps = s.spawn(|| snap::list(env));
         let images = s.spawn(|| appimage::find(env));
-        let icons = s.spawn(|| Icons::new(env, &setting("org.gnome.desktop.interface", "icon-theme").unwrap_or_default()));
-        let launchers = s.spawn(|| desktop::collect(env));
-        let initial = s.spawn(deb::first_installation);
-        let db = deb::Database::load(&env.dpkg).unwrap_or_default();
-        let (flatpaks, snaps, images) = (flatpaks.join().unwrap_or_default(), snaps.join().unwrap_or_default(), images.join().unwrap_or_default());
-        (flatpaks, snaps, images, db, icons.join().unwrap(), launchers.join().unwrap(), initial.join().unwrap_or_default())
-    });
-    let mut sorter = Sorter { env, db: &db, apps: BTreeMap::new(), named: HashMap::new(), owners: HashMap::new() };
-    for app in flatpaks.into_iter().chain(snaps) {
-        sorter.apps.insert(app.key.clone(), app);
-    }
-    sorter.find_owners(shown.iter().chain(&shadowed), &images);
-    for launcher in shown.iter().chain(&shadowed) {
-        sorter.place(launcher);
-    }
-    for image in images {
-        sorter.place_image(&image);
-    }
-    for package in deb::user_commands(&db, &env.dpkg, initial.as_deref()) {
-        let key = format!("deb:{package}");
-        if !sorter.apps.contains_key(&key) {
-            let mut app = sorter.debian(&package);
-            app.command_line = true;
-            sorter.apps.insert(key, app);
+        let icons = s.spawn(|| Icons::new(env, &icon_theme()));
+        let state = installed::state(env);
+        let known = Installed::kept(env);
+        let files = known.is_none().then(|| s.spawn(|| Files::read(env)));
+        let (shown, shadowed) = desktop::collect(env);
+        let launchers: Vec<Launcher> = shown.into_iter().chain(shadowed).collect();
+        let entries = side_by_side(&launchers, |launcher| Entry::new(launcher, env));
+        let images = images.join().unwrap_or_default();
+        let ask = paths_to_ask(&entries, &images, env);
+        let installed = known.filter(|known| known.knows(&ask)).unwrap_or_else(|| {
+            let files = files.and_then(|files| files.join().ok()).unwrap_or_else(|| Files::read(env));
+            Installed::new(env, &state, files, &ask)
+        });
+        let mut sorter = Sorter { env, installed: &installed, apps: BTreeMap::new(), named: HashMap::new() };
+        for app in flatpaks.join().unwrap_or_default().into_iter().chain(snaps.join().unwrap_or_default()) {
+            sorter.apps.insert(app.key.clone(), app);
         }
+        for entry in &entries {
+            sorter.place(entry);
+        }
+        for image in images {
+            sorter.place_image(&image);
+        }
+        for package in &installed.commands {
+            let key = format!("deb:{package}");
+            if !sorter.apps.contains_key(&key) {
+                let mut app = sorter.debian(package);
+                app.command_line = true;
+                sorter.apps.insert(key, app);
+            }
+        }
+        let Sorter { apps, named, .. } = sorter;
+        finish(apps, &named, &icons.join().unwrap(), env)
+    })
+}
+
+/// A launcher and the program behind it, which takes some looking.
+struct Entry<'a> {
+    launcher: &'a Launcher,
+    program: Option<PathBuf>,
+    /// The program with links followed.
+    real: Option<PathBuf>,
+}
+
+impl<'a> Entry<'a> {
+    fn new(launcher: &'a Launcher, env: &Env) -> Self {
+        let program = launcher.program(env);
+        let real = program.as_ref().and_then(|p| p.canonicalize().ok());
+        Self { launcher, program, real }
     }
-    let Sorter { mut apps, named, .. } = sorter;
+}
+
+/// The paths whose owners tell which package a launcher belongs to.
+fn paths_to_ask(entries: &[Entry], images: &[PathBuf], env: &Env) -> Vec<PathBuf> {
+    let mut ask: Vec<PathBuf> = images.to_vec();
+    for entry in entries {
+        ask.push(entry.launcher.origin().into());
+        ask.extend(entry.real.iter().chain(&entry.program).cloned());
+    }
+    let twins: Vec<PathBuf> = ask.iter().filter_map(|p| installed::twin(p)).collect();
+    ask.extend(twins);
+    ask.retain(|p| !p.starts_with(&env.home));
+    ask.sort();
+    ask.dedup();
+    ask
+}
+
+/// Fills in what depends on everything being in its place: names, icons and sizes.
+fn finish(mut apps: BTreeMap<String, App>, named: &HashMap<String, &Launcher>, icons: &Icons, env: &Env) -> Vec<App> {
     for (key, app) in &mut apps {
         if let Some(launcher) = named.get(key) {
             app.scale = launcher.scale.filter(|_| app.scalable);
@@ -76,120 +125,95 @@ pub fn scan(env: &Env) -> Vec<App> {
         app.tokens.sort();
         app.tokens.dedup();
     }
+    icons.keep(env);
     // An application only something else starts (no launcher in the menu, not a command) is not one the user knows about.
     let mut apps: Vec<App> = apps.into_values().filter(|a| !a.name.is_empty()).collect();
     apps.sort_by_cached_key(|a| (a.name.to_lowercase(), a.source, a.key.clone()));
     std::thread::scope(|s| {
         for app in apps.iter_mut().filter(|a| a.size.is_none()) {
             let size = &mut app.size;
-            match &app.handle {
-                Handle::Manual { files } if !files.is_empty() => {
-                    s.spawn(move || *size = Some(files.iter().map(|f| leftovers::disk_usage(f)).sum()));
-                }
-                Handle::Debian { package } => {
-                    s.spawn(move || *size = Some(deb::measure(&env.dpkg, package)));
-                }
-                _ => {}
+            if let Handle::Manual { files } = &app.handle
+                && !files.is_empty()
+            {
+                s.spawn(move || *size = Some(files.iter().map(|f| leftovers::disk_usage(f)).sum()));
             }
         }
     });
     apps
 }
 
-/// All settings of a GNOME schema, without the quotes: as quick as asking for one.
-pub fn settings(schema: &str) -> HashMap<String, String> {
-    let out = std::process::Command::new("gsettings").args(["list-recursively", schema]).output().map(|o| o.stdout).unwrap_or_default();
+/// The settings in a GNOME schema, without the quotes.
+pub fn settings(env: &Env, schema: &str) -> HashMap<String, String> {
+    let ask = || {
+        let out = std::process::Command::new("gsettings").args(["list-recursively", schema]).output().ok().filter(|o| o.status.success())?;
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    // What the user chose, what an administrator did, and what applies when neither did. Each is put in the place of the one before.
+    let own = [env.config.join("dconf/user"), "/etc/dconf/db".into(), "/etc/dconf/profile".into()];
+    let defaults = env.data_dirs.iter().map(|dir| dir.join("glib-2.0/schemas/gschemas.compiled"));
+    let mut state = State::of(own.into_iter().chain(defaults));
+    for name in ["XDG_CURRENT_DESKTOP", "GSETTINGS_BACKEND", "GSETTINGS_SCHEMA_DIR", "DCONF_PROFILE"] {
+        state = state.and(format!("{:?}", std::env::var_os(name)));
+    }
     let read = |line: &str| {
         let (key, value) = line.strip_prefix(schema)?.trim_start().split_once(' ')?;
         Some((key.to_owned(), value.trim().trim_matches('\'').to_owned()))
     };
-    String::from_utf8_lossy(&out).lines().filter_map(read).collect()
-}
-
-/// A GNOME setting, without the quotes.
-pub fn setting(schema: &str, key: &str) -> Option<String> {
-    let out = std::process::Command::new("gsettings").args(["get", schema, key]).output().ok().filter(|o| o.status.success())?;
-    Some(String::from_utf8_lossy(&out.stdout).trim().trim_matches('\'').to_owned())
+    kept(env, &format!("settings-{schema}"), &state, ask).unwrap_or_default().lines().filter_map(read).collect()
 }
 
 struct Sorter<'a> {
     env: &'a Env,
-    db: &'a deb::Database,
+    installed: &'a Installed,
     apps: BTreeMap<String, App>,
     /// The launcher each application is named after.
-    named: HashMap<String, Launcher>,
-    /// Launchers and programs to the packages that own them.
-    owners: HashMap<PathBuf, String>,
+    named: HashMap<String, &'a Launcher>,
 }
 
-impl Sorter<'_> {
-    fn find_owners<'b>(&mut self, launchers: impl Iterator<Item = &'b Launcher>, images: &[PathBuf]) {
-        let mut ask: Vec<PathBuf> = images.to_vec();
-        for launcher in launchers {
-            ask.push(launcher.origin().into());
-            if let Some(program) = launcher.program(self.env) {
-                ask.extend(program.canonicalize());
-                ask.push(program);
-            }
-        }
-        // Since the merge of /bin into /usr/bin, packages may list either.
-        let twins: Vec<PathBuf> = ask.iter().filter_map(|p| Some(Path::new("/").join(p.strip_prefix("/usr").ok()?))).collect();
-        ask.extend(twins);
-        ask.retain(|p| !p.starts_with(&self.env.home));
-        ask.sort();
-        ask.dedup();
-        self.owners = self.db.owners(&self.env.dpkg, &ask);
-    }
-
-    fn owner(&self, path: &Path) -> Option<&String> {
-        let twin = path.strip_prefix("/usr").ok().map(|p| Path::new("/").join(p));
-        self.owners.get(path).or_else(|| self.owners.get(&twin?)).filter(|p| self.db.packages.contains_key(*p))
-    }
-
-    fn place(&mut self, launcher: &Launcher) {
-        let Some(key) = self.belongs_to(launcher) else { return };
-        let env = self.env;
+impl<'a> Sorter<'a> {
+    fn place(&mut self, entry: &Entry<'a>) {
+        let Some(key) = self.belongs_to(entry) else { return };
+        let launcher = entry.launcher;
         let Some(app) = self.apps.get_mut(&key) else { return };
         if !app.launchers.contains(&launcher.path) {
             app.launchers.push(launcher.path.clone());
         }
-        app.scalable |= launcher.visible && !launcher.terminal && launcher.program(env).is_some();
+        app.scalable |= launcher.visible && !launcher.terminal && entry.program.is_some();
         // Flatpak and Snap already told us all there is to know about names.
         if !matches!(app.source, Source::Flatpak) {
             app.tokens.push(launcher.id.trim_start_matches(&format!("{}_", app.identifier())).to_owned());
             app.tokens.extend((!launcher.wm_class.is_empty()).then(|| launcher.wm_class.clone()));
-            if let Some(program) = launcher.program(env) {
-                let stem = if appimage::named_like_one(&program) { program.file_stem() } else { program.file_name() };
+            if let Some(program) = &entry.program {
+                let stem = if appimage::named_like_one(program) { program.file_stem() } else { program.file_name() };
                 app.tokens.extend(stem.map(|s| s.to_string_lossy().into_owned()).filter(|s| !RUNNERS.contains(&s.as_str())));
-                app.programs.extend(running_from(&program));
+                app.programs.extend(entry.real.as_deref().and_then(running_from));
             }
         }
-        let better = |old: &Launcher| {
+        let better = |old: &&Launcher| {
             let rank = |l: &Launcher| (l.visible, launcher_fits(l, &key), std::cmp::Reverse(l.name.len()));
             rank(launcher) > rank(old)
         };
         if self.named.get(&key).is_none_or(better) {
-            self.named.insert(key, launcher.clone());
+            self.named.insert(key, launcher);
         }
     }
 
     /// The application `launcher` starts, added to the list if this is the first time it is seen.
-    fn belongs_to(&mut self, launcher: &Launcher) -> Option<String> {
+    fn belongs_to(&mut self, entry: &Entry) -> Option<String> {
+        let Entry { launcher, program, real } = entry;
         let command = launcher.command();
         let flatpak_run = command.first().is_some_and(|c| c.ends_with("flatpak")) && command.get(1).is_some_and(|c| c == "run");
         let flatpak_id = launcher.flatpak.clone().or_else(|| flatpak_run.then(|| command[2..].iter().find(|w| !w.starts_with('-')).cloned())?);
         if let Some(id) = flatpak_id {
             // (the user's own installation comes first, as it does in the menu)
             let of = |scope: &str| self.apps.keys().find(|k| k.starts_with(&format!("flatpak:{scope}:{id}:"))).cloned();
-            return of("user").or_else(|| of("system")).or_else(|| self.manual(launcher));
+            return of("user").or_else(|| of("system")).or_else(|| self.manual(entry));
         }
         if let Some(name) = &launcher.snap {
             return Some(format!("snap:{name}")).filter(|k| self.apps.contains_key(k));
         }
-        let program = launcher.program(self.env);
-        let real = program.as_ref().and_then(|p| p.canonicalize().ok());
-        let package = self.owner(launcher.origin()).or_else(|| {
-            let owner = real.as_ref().and_then(|p| self.owner(p)).or_else(|| program.as_ref().and_then(|p| self.owner(p)))?;
+        let package = self.installed.owner(launcher.origin()).or_else(|| {
+            let owner = real.as_ref().and_then(|p| self.installed.owner(p)).or_else(|| program.as_ref().and_then(|p| self.installed.owner(p)))?;
             let name = program.as_ref()?.file_name()?.to_string_lossy();
             // `steam steam://rungameid/1` is a game, not Steam; `brave --app-id=…` is a web page, not Brave.
             let borrows = |w: &String| w.contains("://") || w.starts_with('/') || w.starts_with("--app=") || w.starts_with("--app-id");
@@ -207,10 +231,10 @@ impl Sorter<'_> {
             }
             return Some(key);
         }
-        if let Some(file) = real.filter(|p| appimage::named_like_one(p) && appimage::is_appimage(p)) {
-            return Some(self.add_image(&file));
+        if let Some(file) = real.as_ref().filter(|p| appimage::named_like_one(p) && appimage::is_appimage(p)) {
+            return Some(self.add_image(file));
         }
-        self.manual(launcher)
+        self.manual(entry)
     }
 
     fn blank(source: Source, key: String, handle: Handle) -> App {
@@ -237,22 +261,22 @@ impl Sorter<'_> {
     }
 
     fn debian(&self, package: &str) -> App {
-        let p = &self.db.packages[package];
+        let facts = self.installed.facts(package);
         App {
             name: package.into(),
-            summary: p.summary.clone(),
-            version: p.version.clone(),
-            size: Some(p.size).filter(|s| *s > 0),
-            changed: deb::changed(&self.env.dpkg, package),
+            summary: facts.summary.clone(),
+            version: facts.version.clone(),
+            size: Some(facts.size),
+            changed: facts.changed,
             tokens: vec![package.into()],
-            locked: self.db.refusal(package, &self.db.removal_closure(package)),
+            locked: facts.locked.clone(),
             ..Self::blank(Source::Debian, format!("deb:{package}"), Handle::Debian { package: package.into() })
         }
     }
 
     fn place_image(&mut self, file: &Path) {
         // One that a package installed is that package's program.
-        if self.owner(file).is_none() {
+        if self.installed.owner(file).is_none() {
             self.add_image(file);
         }
     }
@@ -271,19 +295,19 @@ impl Sorter<'_> {
     }
 
     /// A program unpacked by hand, or a launcher with nothing behind it.
-    fn manual(&mut self, launcher: &Launcher) -> Option<String> {
-        let program = launcher.program(self.env);
+    fn manual(&mut self, entry: &Entry) -> Option<String> {
+        let Entry { launcher, program, real } = entry;
         let mut files = Vec::new();
         let mut note = None;
         let mut locked = None;
-        match &program {
+        match program {
             None => {
                 note = Some("Its program is gone. Only the launcher is left.".to_owned());
                 // (and the link to it, if that is what stopped working)
                 let link = launcher.command().first().map(PathBuf::from);
                 files.extend(link.filter(|l| l.is_symlink() && l.parent() == Some(&self.env.home.join(".local/bin"))));
             }
-            Some(program) => match program_files(program, launcher, self.env) {
+            Some(program) => match real.as_deref().and_then(|real| program_files(program, real, launcher, self.env)) {
                 Some(found) => {
                     locked = found.iter().find_map(|f| outside(f, self.env));
                     files = found;
@@ -315,8 +339,7 @@ fn outside(path: &Path, env: &Env) -> Option<String> {
 }
 
 /// Where a process of this program would have been started from.
-fn running_from(program: &Path) -> Option<PathBuf> {
-    let real = program.canonicalize().ok()?;
+fn running_from(real: &Path) -> Option<PathBuf> {
     let parent = real.parent()?;
     let own_folder = real.starts_with("/opt") || real.starts_with("/usr/lib") || real.starts_with("/usr/share");
     // `/opt/Foo/bin/foo` runs helpers from all over `/opt/Foo`; a program in `/usr/bin` stands alone.
@@ -325,18 +348,17 @@ fn running_from(program: &Path) -> Option<PathBuf> {
     } else if own_folder {
         parent.into()
     } else {
-        real
+        real.into()
     })
     .filter(|p: &PathBuf| !RUNNERS.iter().any(|r| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(r))))
 }
 
 /// The files that make up a program installed by hand, or `None` when it is only borrowed from somewhere the user works.
-fn program_files(program: &Path, launcher: &Launcher, env: &Env) -> Option<Vec<PathBuf>> {
+fn program_files(program: &Path, real: &Path, launcher: &Launcher, env: &Env) -> Option<Vec<PathBuf>> {
     let name = program.file_name()?.to_string_lossy().into_owned();
     if RUNNERS.contains(&name.as_str()) {
         return None;
     }
-    let real = program.canonicalize().ok()?;
     let names: Vec<String> = [name.as_str(), &launcher.id, &launcher.name, &launcher.wm_class, launcher.id.rsplit('.').next().unwrap_or("")]
         .iter()
         .map(|n| leftovers::normal(n))

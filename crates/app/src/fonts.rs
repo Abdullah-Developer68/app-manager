@@ -1,36 +1,35 @@
 //! The list of installed fonts, remembered between starts.
 //!
 //! GPUI's text library reads every font file on the computer before a window can open: a second or more when they are not in memory yet.
-//! What it takes from them is kept in `~/.cache/app-manager/fonts.json` instead, for as long as the font folders have not changed,
+//! What it takes from them is kept in `~/.cache/app-manager/fonts` instead, for as long as the font folders have not changed,
 //! which is how the rest of the desktop does it too. The list itself is the same one, in the same order: the order decides which font
 //! wins when two are equally good.
 
-use app_manager_core::{env::Env, side_by_side};
+use app_manager_core::{env::Env, kept, side_by_side};
 use cosmic_text::{
     WeightAxes,
     fontdb::{Database, FaceInfo, ID, Language, Source, Stretch, Style, Weight},
     weight_axis,
 };
-use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
+    fmt::Write,
     fs::{self, DirEntry, FileType},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::Arc,
     thread::JoinHandle,
     time::{Duration, SystemTime},
 };
 
-/// Goes up when [`Index`] changes, so an older one is not misread.
-const FORMAT: u32 = 1;
+/// The first and the last line of the saved list. The number goes up when [`Index`] changes, so an older one is not misread.
+const FIRST: &str = "fonts 2";
+const LAST: &str = "end";
 
 /// Seconds and nanoseconds. The time a folder or file last changed in any way, which nothing can set back.
 type Changed = (i64, i64);
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq)]
 struct Index {
-    format: u32,
     roots: Vec<PathBuf>,
     /// Every folder that was looked in. `None` for one that is not there.
     folders: Vec<(PathBuf, Option<Changed>)>,
@@ -39,14 +38,14 @@ struct Index {
     files: Vec<File>,
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq)]
 struct File {
     path: PathBuf,
     changed: Option<Changed>,
     faces: Vec<Face>,
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq)]
 struct Face {
     index: u32,
     families: Vec<String>,
@@ -62,22 +61,27 @@ struct Face {
 
 /// Puts the installed fonts into `db`, as [`Database::load_system_fonts`] would.
 pub fn load(db: &mut Database) -> WeightAxes {
-    load_from(db, roots, &Env::system().cache.join("app-manager/fonts.json")).0
+    load_from(db, roots, &Env::system().cache.join("app-manager/fonts")).0
 }
 
 /// Also returns the thread that looks after the saved list.
-fn load_from(db: &mut Database, roots: impl Fn(&mut Database) -> Vec<PathBuf>, saved: &Path) -> (WeightAxes, JoinHandle<()>) {
-    let roots = roots(db);
-    let known = Index::read(saved).filter(|index| index.is_current(&roots));
+fn load_from(db: &mut Database, roots: impl FnOnce(&mut Database) -> Vec<PathBuf> + Send, saved: &Path) -> (WeightAxes, JoinHandle<()>) {
+    let (roots, known) = std::thread::scope(|s| {
+        let roots = s.spawn(|| roots(db));
+        let known = Index::read(saved);
+        (roots.join().unwrap(), known)
+    });
+    let known = known.filter(|index| index.is_current(&roots));
     let is_new = known.is_none();
-    let index = Arc::new(known.unwrap_or_else(|| Index::build(roots)));
-    let axes = index.fill(db);
+    let index = known.unwrap_or_else(|| Index::build(roots));
+    if is_new {
+        index.save(saved);
+    }
+    let (axes, files) = index.fill(db);
     let saved = saved.to_owned();
-    // Neither is worth waiting for.
+    // (not worth waiting for)
     let upkeep = std::thread::spawn(move || {
-        if is_new {
-            index.save(&saved);
-        } else if !index.files_are_current() {
+        if !is_new && !are_current(&files) {
             // A font was overwritten in place, which does not show on its folder. The next start reads them again.
             let _ = fs::remove_file(saved);
         }
@@ -85,20 +89,17 @@ fn load_from(db: &mut Database, roots: impl Fn(&mut Database) -> Vec<PathBuf>, s
     (axes, upkeep)
 }
 
+fn are_current(files: &[(PathBuf, Option<Changed>)]) -> bool {
+    files.iter().all(|(file, was)| changed(file) == *was)
+}
+
 impl Index {
     fn read(saved: &Path) -> Option<Self> {
-        serde_json::from_slice(&fs::read(saved).ok()?).ok()
+        Self::parse(&fs::read_to_string(saved).ok()?)
     }
 
     fn is_current(&self, roots: &[PathBuf]) -> bool {
-        self.format == FORMAT
-            && self.roots == roots
-            && self.folders.iter().all(|(folder, was)| changed(folder) == *was)
-            && self.links.iter().all(|(link, was)| link.canonicalize().ok() == *was)
-    }
-
-    fn files_are_current(&self) -> bool {
-        self.files.iter().all(|file| changed(&file.path) == file.changed)
+        self.roots == roots && are_current(&self.folders) && self.links.iter().all(|(link, was)| link.canonicalize().ok() == *was)
     }
 
     fn build(roots: Vec<PathBuf>) -> Self {
@@ -107,7 +108,7 @@ impl Index {
             walk.enter(root);
         }
         let files = side_by_side(&walk.files, |path| read(path));
-        Self { format: FORMAT, roots, folders: walk.folders, links: walk.links, files }
+        Self { roots, folders: walk.folders, links: walk.links, files }
     }
 
     fn save(&self, saved: &Path) {
@@ -115,31 +116,90 @@ impl Index {
         let settled = SystemTime::now() - Duration::from_secs(2);
         let settled = settled.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |t| t.as_secs() as i64);
         let changes = self.folders.iter().map(|(_, changed)| changed).chain(self.files.iter().map(|f| &f.changed));
-        if changes.flatten().any(|(seconds, _)| *seconds >= settled) {
-            return;
-        }
-        // Written beside it and moved into place, so nobody ever reads half of it. Without it the next start is only slower.
-        let beside = saved.with_extension(format!("{}.tmp", std::process::id()));
-        let written = saved
-            .parent()
-            .map(fs::create_dir_all)
-            .transpose()
-            .and_then(|_| fs::write(&beside, serde_json::to_vec(self)?))
-            .and_then(|()| fs::rename(&beside, saved));
-        if written.is_err() {
-            let _ = fs::remove_file(beside);
+        if !changes.flatten().any(|(seconds, _)| *seconds >= settled)
+            && let Some(text) = self.text()
+        {
+            kept::put(saved, &[text.as_bytes()]);
         }
     }
 
-    fn fill(&self, db: &mut Database) -> WeightAxes {
-        let mut axes = WeightAxes::default();
+    /// One line for everything there is, its parts with a tab in between. The first letter tells what it is; the faces of a file follow it
+    /// and have none. `None` when there is a name that cannot be written like that.
+    fn text(&self) -> Option<String> {
+        let plain = |text: &str| (!text.contains(['\t', '\n'])).then(|| text.to_owned());
+        let place = |path: &Path| plain(path.to_str()?);
+        let when = |changed: &Option<Changed>| changed.map_or_else(|| "-".to_owned(), |(seconds, rest)| format!("{seconds}.{rest}"));
+        let mut out = format!("{FIRST}\n");
+        for root in &self.roots {
+            writeln!(out, "R\t{}", place(root)?).ok()?;
+        }
+        for (folder, changed) in &self.folders {
+            writeln!(out, "D\t{}\t{}", when(changed), place(folder)?).ok()?;
+        }
+        for (link, target) in &self.links {
+            // (it leads to a full path, so there is no mistaking one that leads nowhere)
+            let target = target.as_ref().map_or_else(|| Some("-".to_owned()), |target| place(target))?;
+            writeln!(out, "L\t{}\t{target}", place(link)?).ok()?;
+        }
         for file in &self.files {
+            writeln!(out, "F\t{}\t{}", when(&file.changed), place(&file.path)?).ok()?;
             for face in &file.faces {
-                let id = db.push_face_info(face.info(&file.path));
-                axes.insert(id, face.weights);
+                let Face { index, style, weight, stretch, .. } = face;
+                let weights = face.weights.map_or_else(|| "-".to_owned(), |(from, to)| format!("{from}:{to}"));
+                write!(out, "\t{index}\t{style}\t{weight}\t{stretch}\t{}\t{weights}\t{}", u8::from(face.monospaced), plain(&face.name)?).ok()?;
+                for family in &face.families {
+                    write!(out, "\t{}", plain(family)?).ok()?;
+                }
+                out.push('\n');
             }
         }
-        axes
+        writeln!(out, "{LAST}").ok()?;
+        Some(out)
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let when = |text: &str| match text.split_once('.') {
+            Some((seconds, rest)) => Some(Some((seconds.parse().ok()?, rest.parse().ok()?))),
+            None => (text == "-").then_some(None),
+        };
+        let mut lines = text.strip_prefix(FIRST)?.strip_prefix('\n')?.strip_suffix('\n')?.strip_suffix(LAST)?.lines();
+        let mut index = Self { roots: Vec::new(), folders: Vec::new(), links: Vec::new(), files: Vec::new() };
+        lines.try_for_each(|line| {
+            let (kind, rest) = line.split_once('\t')?;
+            match kind {
+                "" => index.files.last_mut()?.faces.push(Face::parse(rest)?),
+                "R" => index.roots.push(rest.into()),
+                "D" => {
+                    let (changed, folder) = rest.split_once('\t')?;
+                    index.folders.push((folder.into(), when(changed)?));
+                }
+                "L" => {
+                    let (link, target) = rest.split_once('\t')?;
+                    index.links.push((link.into(), (target != "-").then(|| target.into())));
+                }
+                "F" => {
+                    let (changed, path) = rest.split_once('\t')?;
+                    index.files.push(File { path: path.into(), changed: when(changed)?, faces: Vec::new() });
+                }
+                _ => return None,
+            }
+            Some(())
+        })?;
+        Some(index)
+    }
+
+    /// Also returns what the files looked like.
+    fn fill(self, db: &mut Database) -> (WeightAxes, Vec<(PathBuf, Option<Changed>)>) {
+        let mut axes = WeightAxes::default();
+        let mut files = Vec::with_capacity(self.files.len());
+        for file in self.files {
+            for face in file.faces {
+                let weights = face.weights;
+                axes.insert(db.push_face_info(face.info(&file.path)), weights);
+            }
+            files.push((file.path, file.changed));
+        }
+        (axes, files)
     }
 }
 
@@ -170,14 +230,31 @@ impl Face {
         }
     }
 
-    fn info(&self, path: &Path) -> FaceInfo {
+    fn parse(line: &str) -> Option<Self> {
+        let mut parts = line.split('\t');
+        Some(Self {
+            index: parts.next()?.parse().ok()?,
+            style: parts.next()?.parse().ok()?,
+            weight: parts.next()?.parse().ok()?,
+            stretch: parts.next()?.parse().ok()?,
+            monospaced: parts.next()? == "1",
+            weights: match parts.next()? {
+                "-" => None,
+                weights => weights.split_once(':').and_then(|(from, to)| Some(Some((from.parse().ok()?, to.parse().ok()?))))?,
+            },
+            name: parts.next()?.to_owned(),
+            families: parts.map(str::to_owned).collect(),
+        })
+    }
+
+    fn info(self, path: &Path) -> FaceInfo {
         FaceInfo {
             id: ID::dummy(),
             source: Source::File(path.into()),
             index: self.index,
             // (nothing asks which language a name is in, only which comes first)
-            families: self.families.iter().map(|name| (name.clone(), Language::English_UnitedStates)).collect(),
-            post_script_name: self.name.clone(),
+            families: self.families.into_iter().map(|name| (name, Language::English_UnitedStates)).collect(),
+            post_script_name: self.name,
             style: STYLES.get(usize::from(self.style)).copied().unwrap_or_default(),
             weight: Weight(self.weight),
             stretch: STRETCHES.get(usize::from(self.stretch).wrapping_sub(1)).copied().unwrap_or_default(),
@@ -317,7 +394,9 @@ mod tests {
         expected.load_system_fonts();
         let mut db = Database::new();
         let index = Index::build(roots(&mut db));
-        let axes = index.fill(&mut db);
+        // Nothing is lost on the way to the disk and back.
+        let index = Index::parse(&index.text().unwrap()).inspect(|same| assert!(*same == index)).unwrap();
+        let (axes, _) = index.fill(&mut db);
         assert_eq!(names(&db), names(&expected));
         let families = |db: &Database| {
             use cosmic_text::fontdb::Family::*;
@@ -327,9 +406,6 @@ mod tests {
         for (ours, theirs) in db.faces().zip(expected.faces()) {
             assert_eq!(axes[&ours.id], weight_axis(&expected, theirs.id), "{ours:?}");
         }
-        // Nothing is lost on the way to the disk and back.
-        let text = serde_json::to_vec(&index).unwrap();
-        assert_eq!(serde_json::from_slice::<Index>(&text).unwrap(), index);
     }
 
     #[test]
@@ -362,7 +438,7 @@ mod tests {
         let fonts = some_fonts();
         let [a, b, c, ..] = fonts.as_slice() else { return };
         let at = folder("changes");
-        let (root, saved) = (at.join("fonts"), at.join("cache/fonts.json"));
+        let (root, saved) = (at.join("fonts"), at.join("cache/fonts"));
         let absent = at.join("absent");
         let roots = vec![root.clone(), absent.clone()];
         fs::create_dir(root.join("sub")).unwrap();
@@ -380,9 +456,9 @@ mod tests {
         index.save(&saved);
         assert_eq!(Index::read(&saved).as_ref(), Some(&index));
         assert_eq!(fs::read_dir(at.join("cache")).unwrap().count(), 1);
-        assert!(index.is_current(&roots) && index.files_are_current());
+        let files = |index: &Index| -> Vec<_> { index.files.iter().map(|f| (f.path.clone(), f.changed)).collect() };
+        assert!(index.is_current(&roots) && are_current(&files(&index)));
         assert!(!index.is_current(&roots[..1]));
-        assert!(!Index { format: 0, ..Index::build(roots.clone()) }.is_current(&roots));
 
         let changed_by = |change: &dyn Fn()| {
             let index = Index::build(roots.clone());
@@ -406,7 +482,7 @@ mod tests {
         let index = Index::build(roots.clone());
         std::thread::sleep(Duration::from_millis(20));
         fs::write(at.join("b.ttf"), fs::read(c).unwrap()).unwrap();
-        assert!(index.is_current(&roots) && !index.files_are_current());
+        assert!(index.is_current(&roots) && !are_current(&files(&index)));
         fs::remove_dir_all(at).unwrap();
     }
 
@@ -415,9 +491,13 @@ mod tests {
         let fonts = some_fonts();
         let [a, ..] = fonts.as_slice() else { return };
         let at = folder("damaged");
-        let (root, saved) = (at.join("fonts"), at.join("fonts.json"));
+        let (root, saved) = (at.join("fonts"), at.join("saved"));
         fs::copy(a, root.join("a.ttf")).unwrap();
-        for text in ["", "{", "[]", r#"{"format":1}"#] {
+        let whole = Index::build(vec![root.clone()]).text().unwrap();
+        assert!(Index::parse(&whole).is_some());
+        let without_file: String = whole.split_inclusive('\n').filter(|line| !line.starts_with("F\t")).collect();
+        for text in ["", "{", "fonts 2\n", "fonts 2\nX\ty\nend\n", &whole.replace(FIRST, "fonts 1"), &whole[..whole.len() / 2], &without_file] {
+            assert!(Index::parse(text).is_none(), "{text}");
             fs::write(&saved, text).unwrap();
             let mut db = Database::new();
             load_from(&mut db, |_| vec![root.clone()], &saved).1.join().unwrap();

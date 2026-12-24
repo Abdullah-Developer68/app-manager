@@ -199,6 +199,8 @@ dependencies = [
  "fontconfig-parser",
  "gpui",
  "gpui_platform",
+ "gpui_platform_linux",
+ "gpui_renderer_wgpu",
  "image",
  "serde",
  "serde_json",
@@ -210,6 +212,7 @@ name = "app-manager-core"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "memchr",
  "serde",
  "serde_json",
 ]
@@ -1991,8 +1994,6 @@ dependencies = [
 [[package]]
 name = "gpui_platform_linux"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "661f1ddbc3dd778f083f4bdffc931dfc13ad02c6d4c1b6b434c4b85dbcf12f51"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -2026,6 +2027,7 @@ dependencies = [
  "wayland-protocols",
  "wayland-protocols-plasma",
  "wayland-protocols-wlr",
+ "wayland-sys",
  "x11rb",
  "xkbcommon",
  "zed-scap",
@@ -2161,8 +2163,6 @@ dependencies = [
 [[package]]
 name = "gpui_renderer_wgpu"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e18c61ed6fc8c58788a14d847138a601f80e35298c7a51c03e5063624ab1a60"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -2173,6 +2173,7 @@ dependencies = [
  "itertools 0.14.0",
  "js-sys",
  "log",
+ "naga",
  "parking_lot",
  "profiling",
  "raw-window-handle",

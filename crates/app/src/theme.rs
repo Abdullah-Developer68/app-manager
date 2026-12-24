@@ -1,6 +1,6 @@
 //! Colours and measures. `docs/DESIGN.md` says what each is for.
 
-use app_manager_core::scan::settings;
+use app_manager_core::{env::Env, scan::settings};
 use gpui::{Hsla, Pixels, SharedString, px, rgb};
 use serde::{Deserialize, Serialize};
 
@@ -77,11 +77,12 @@ pub struct Desktop {
     /// Whether it is dark. Only for the first frame: the desktop tells the window itself a moment later, and again when it changes.
     pub dark: bool,
     accent: (u32, u32),
+    pub icon_theme: String,
 }
 
 impl Desktop {
-    pub fn read() -> Self {
-        let settings = settings("org.gnome.desktop.interface");
+    pub fn read(env: &Env) -> Self {
+        let settings = settings(env, "org.gnome.desktop.interface");
         let get = |key: &str| settings.get(key).map_or("", String::as_str);
         let font = get("font-name");
         // `Inter Medium 10`: the size and the weight are not part of the family.
@@ -92,7 +93,12 @@ impl Desktop {
         // Other desktops may leave this one behind, and say something else to the window.
         let gnome = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.split(':').any(|d| d == "GNOME"));
         let dark = gnome && get("color-scheme") == "prefer-dark";
-        Self { font: if font.is_empty() { "Inter".into() } else { font.into() }, dark, accent: accent_of(get("gtk-theme")) }
+        Self {
+            font: if font.is_empty() { "Inter".into() } else { font.into() },
+            dark,
+            accent: accent_of(get("gtk-theme")),
+            icon_theme: get("icon-theme").into(),
+        }
     }
 }
 

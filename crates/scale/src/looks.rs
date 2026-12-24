@@ -7,10 +7,13 @@ use xwayland_satellite::{AppNames, AppSettings, SettingValue, TitleBars, TitleBu
 
 /// `scale` with the desktop's looks. `screen` is the scale of the screen, where it is known.
 pub fn read(scale: f64, screen: Option<f64>) -> AppSettings {
-    let (desktop, windows, app_names) = std::thread::scope(|s| {
-        let windows = s.spawn(|| scan::setting("org.gnome.desktop.wm.preferences", "button-layout"));
-        let names = s.spawn(|| app_names(Path::new(&std::env::var_os("GIO_LAUNCHED_DESKTOP_FILE")?), &Env::system()));
-        (scan::settings("org.gnome.desktop.interface"), windows.join().ok().flatten(), names.join().ok().flatten())
+    let env = &Env::system();
+    let (desktop, font, windows, app_names) = std::thread::scope(|s| {
+        let windows = s.spawn(|| scan::settings(env, "org.gnome.desktop.wm.preferences").remove("button-layout"));
+        let names = s.spawn(|| app_names(Path::new(&std::env::var_os("GIO_LAUNCHED_DESKTOP_FILE")?), env));
+        let desktop = scan::settings(env, "org.gnome.desktop.interface");
+        let font = desktop.get("font-name").filter(|name| !name.is_empty()).and_then(|name| bold_font(name));
+        (desktop, font, windows.join().ok().flatten(), names.join().ok().flatten())
     });
     let get = |key: &str| desktop.get(key).filter(|v| !v.is_empty()).map(String::as_str);
     let pointer = get("cursor-size").and_then(|s| s.rsplit(' ').next()?.parse::<f64>().ok()).filter(|s| *s > 0.0).unwrap_or(24.0);
@@ -20,7 +23,7 @@ pub fn read(scale: f64, screen: Option<f64>) -> AppSettings {
         dark: get("color-scheme") == Some("prefer-dark") || get("gtk-theme").is_some_and(|t| t.to_lowercase().ends_with("-dark")),
         left,
         right,
-        font: get("font-name").and_then(bold_font),
+        font,
         cursor: Some((cursor_theme.into(), pointer as u32)),
     };
     let mut out =

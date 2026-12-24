@@ -12,7 +12,8 @@ pub fn icon(name: &'static str, size: f32, color: Hsla) -> gpui::Svg {
 }
 
 pub fn spinner(id: impl Into<ElementId>, size: f32, color: Hsla) -> AnyElement {
-    let turn = Animation::new(Duration::from_millis(900)).repeat();
+    // (every step draws the whole window again, for as long as an update takes)
+    let turn = Animation::new(Duration::from_millis(900)).repeat().with_max_fps(30.);
     icon("loader", size, color).with_animation(id, turn, |icon, t| icon.with_transformation(Transformation::rotate(percentage(t)))).into_any_element()
 }
 

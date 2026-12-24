@@ -94,13 +94,21 @@ cargo test --workspace   # deletes nothing outside its own temporary folders
 | `crates/helper` | Installed as `/usr/libexec/app-manager-helper`. The only part that runs as root, through `pkexec`. Before a removal it asks apt again what would go, and stops if that is not exactly what you agreed to, or if the system needs it. It also installs updates of packages and snaps, and fetches package lists. |
 | `crates/scale` | Installed as `/usr/libexec/app-manager-scale`. Starts an application at its own scale, and stays until it closes. |
 | `vendor/xwayland-satellite` | The display layer, with [changes](vendor/xwayland-satellite/CHANGES.md): one application at a fixed scale, each of its pixels one of the screen's, with title bars like those of the desktop. |
-| `vendor/cosmic-text` | GPUI's text library with [one change](vendor/cosmic-text/CHANGES.md): it takes the list of installed fonts from the app. |
+| `vendor/cosmic-text` | GPUI's text library, with [changes](vendor/cosmic-text/CHANGES.md): it takes the list of installed fonts from the app. |
+| `vendor/gpui_renderer_wgpu` | GPUI's renderer, with [changes](vendor/gpui_renderer_wgpu/CHANGES.md): it gets the graphics ready while there is no window yet, and keeps the letters it drew. |
+| `vendor/gpui_platform_linux` | GPUI's Linux layer, with [changes](vendor/gpui_platform_linux/CHANGES.md): it asks for the first window before the app opens it. |
 
 What makes it open fast:
 
-- The list of installed fonts is kept in `~/.cache/app-manager/fonts.json` until a font folder changes ([`fonts.rs`](crates/app/src/fonts.rs)). Reading every font file took most of a cold start. The file can be deleted at any time.
-- The applications, their icons and the glass are prepared while the graphics are being set up ([`early.rs`](crates/app/src/early.rs)).
-- dpkg's and apt's own files are read directly instead of asking `dpkg-query` and `apt-mark`. A test compares the answers. Whatever decides about a removal still asks the commands.
+- What was found last time is kept in `~/.cache/app-manager` until the files or folders it came from change: the installed fonts
+  ([`fonts.rs`](crates/app/src/fonts.rs)), the letters as they were drawn ([`letters.rs`](crates/app/src/letters.rs)), the packages with
+  an application ([`installed.rs`](crates/core/src/installed.rs)), the places of the icons and the glass. The folder can be deleted at any time.
+- The applications, their icons and the glass are prepared while the graphics are being set up ([`early.rs`](crates/app/src/early.rs)),
+  and the window is asked for before either is done.
+- Only the graphics driver of the chip in the computer is loaded ([`graphics.rs`](crates/app/src/graphics.rs)). With
+  `APP_MANAGER_ALL_DRIVERS=1` all of them are.
+- dpkg's and apt's own files are read directly instead of asking `dpkg-query` and `apt-mark`. A test compares the answers. Whatever
+  decides about a removal still asks the commands.
 
 A display scale is kept in the application's launcher and nowhere else: its command is led by `~/.local/share/app-manager/scaled`. The
 launcher of a package is copied to `~/.local/share/applications` for that; the copy follows updates of the original, and goes when you go
@@ -115,6 +123,7 @@ Data is matched by name. A folder is ticked for you only if the name is a clear 
 
 [MIT](LICENSE). The icons in the window are from [Lucide](https://lucide.dev) ([ISC](crates/app/assets/icons/LICENSE)), and GPUI is Apache 2.0.
 `vendor/cosmic-text` is by Jeremy Soller and contributors ([MIT](vendor/cosmic-text/LICENSE-MIT) or [Apache 2.0](vendor/cosmic-text/LICENSE-APACHE)).
+`vendor/gpui_renderer_wgpu` and `vendor/gpui_platform_linux` are by Zed Industries and contributors ([Apache 2.0](vendor/gpui_renderer_wgpu/LICENSE-APACHE)).
 `vendor/xwayland-satellite` is by Shawn Wallace and contributors, and it and the changes to it are under the
 [Mozilla Public License 2.0](vendor/xwayland-satellite/LICENSE).
 The look was studied from [RustyFiles](https://github.com/gelenmedya/rustyfiles); no code was taken from it.

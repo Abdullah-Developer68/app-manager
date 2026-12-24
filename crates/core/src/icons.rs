@@ -1,7 +1,11 @@
 //! Finds an application's icon file the way the desktop does: the user's theme first, then what it inherits, then `hicolor`.
 
-use crate::env::Env;
+use crate::{
+    env::Env,
+    kept::{self, Names, State},
+};
 use std::{
+    cell::{Cell, RefCell},
     collections::HashSet,
     path::{Path, PathBuf},
 };
@@ -9,7 +13,14 @@ use std::{
 pub struct Icons {
     /// Folders to look in, best first.
     folders: Vec<PathBuf>,
+    /// What was found in them before, or not found. It holds until something is added to one of the folders or taken away.
+    known: RefCell<Names<Option<PathBuf>>>,
+    state: State,
+    /// Something was looked for that was not known.
+    news: Cell<bool>,
 }
+
+const KEPT: &str = "icon-places";
 
 /// The size, in pixels, icons are picked for: the largest place they are shown at, on a 2x display.
 const WANTED: u32 = 96;
@@ -40,7 +51,26 @@ impl Icons {
             }
         }
         folders.extend(env.data_dirs.iter().map(|d| d.join("pixmaps")).filter(|d| d.is_dir()));
-        Self { folders }
+        let state = folders.iter().fold(State::of(&folders), |state, folder| state.and(folder.to_string_lossy()));
+        let known = kept::read(env, KEPT, &state).unwrap_or_default();
+        let entry = |line: &str| line.split_once('\t').map(|(name, path)| (name.to_owned(), (!path.is_empty()).then(|| PathBuf::from(path))));
+        let known = known.lines().filter_map(entry).collect();
+        Self { folders, known: RefCell::new(known), state, news: Cell::new(false) }
+    }
+
+    /// Remembers for the next time what was found.
+    pub fn keep(&self, env: &Env) {
+        if !self.news.take() {
+            return;
+        }
+        let mut text = String::new();
+        for (name, path) in self.known.borrow().iter() {
+            let path = path.as_ref().map_or(Some(""), |p| p.to_str());
+            if let Some(path) = path.filter(|path| !name.contains(['\t', '\n']) && !path.contains('\n')) {
+                text.extend([name, "\t", path, "\n"]);
+            }
+        }
+        kept::write(env, KEPT, &self.state, &[text.as_bytes()]);
     }
 
     pub fn find(&self, icon: &str) -> Option<PathBuf> {
@@ -54,7 +84,14 @@ impl Icons {
         if icon.contains('/') {
             return None;
         }
-        self.folders.iter().flat_map(|f| [f.join(format!("{icon}.svg")), f.join(format!("{icon}.png"))]).find(|p| p.is_file())
+        // (one that is a link to somewhere else may have gone without its folder changing)
+        if let Some(place) = self.known.borrow().get(icon).filter(|place| place.as_ref().is_none_or(|p| p.is_file())) {
+            return place.clone();
+        }
+        let place = self.folders.iter().flat_map(|f| [f.join(format!("{icon}.svg")), f.join(format!("{icon}.png"))]).find(|p| p.is_file());
+        self.known.borrow_mut().insert(icon.to_owned(), place.clone());
+        self.news.set(true);
+        place
     }
 }
 

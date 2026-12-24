@@ -7,9 +7,10 @@ use crate::{
     leftovers::{self, Leftover},
     running,
 };
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use std::{
-    collections::BTreeSet,
+    cell::LazyCell,
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
 };
 
@@ -33,41 +34,60 @@ pub fn make(app: &App, all: &[App], env: &Env) -> Result<Plan> {
     if let Some(reason) = &app.locked {
         bail!("{reason}");
     }
-    let mut plan = Plan { running: running::is_running(app), ..Default::default() };
-    if let Handle::Debian { package } = &app.handle {
-        plan.packages = deb::simulate(package, false)?;
-        let db = deb::Database::load(&env.dpkg)?;
-        if let Some(reason) = db.refusal(package, &plan.packages.remove) {
-            bail!("{reason}");
+    let files = match &app.handle {
+        Handle::AppImage { file } => vec![file.clone()],
+        Handle::Manual { files } => files.clone(),
+        _ => Vec::new(),
+    };
+    // The dialog waits for this, and most of the time this waits for something itself.
+    std::thread::scope(|s| {
+        let packages = match &app.handle {
+            Handle::Debian { package } => Some((package, s.spawn(|| deb::foresee(package)))),
+            _ => None,
+        };
+        let running = s.spawn(|| running::is_running(app));
+        let data = s.spawn(|| leftovers::find(app, all, env));
+        let db = LazyCell::new(|| deb::Database::load(&env.dpkg));
+        let (system_launchers, files) = with_launchers(app, all, env, files, &db);
+        let mut plan = Plan { system_launchers, files, ..Default::default() };
+        if let Some((package, packages)) = packages {
+            plan.packages = packages.join().unwrap()?;
+            let db = db.as_ref().map_err(|error| anyhow!("{error:#}"))?;
+            if let Some(reason) = db.refusal(package, &plan.packages.remove) {
+                bail!("{reason}");
+            }
+            plan.purges_more = plan.packages.remove.iter().any(|p| db.purge_takes_more(&env.dpkg, p));
+            plan.also = plan.packages.remove.iter().filter(|p| *p != package).cloned().collect();
         }
-        plan.purges_more = plan.packages.remove.iter().any(|p| db.purge_takes_more(&env.dpkg, p));
-        plan.also = plan.packages.remove.iter().filter(|p| *p != package).cloned().collect();
-    }
-    match &app.handle {
-        Handle::AppImage { file } => plan.files.push(file.clone()),
-        Handle::Manual { files } => plan.files.extend(files.iter().cloned()),
-        _ => {}
-    }
-    (plan.system_launchers, plan.files) = with_launchers(app, all, env, plan.files);
-
-    plan.data = leftovers::find(app, all, env);
-    plan.data.retain(|l| leftovers::may_trash_data(&l.path, env) && !plan.files.contains(&l.path));
-    Ok(plan)
+        plan.data = data.join().unwrap();
+        plan.data.retain(|l| leftovers::may_trash_data(&l.path, env) && !plan.files.contains(&l.path));
+        plan.running = running.join().unwrap();
+        Ok(plan)
+    })
 }
 
 /// Adds what points at the application: its launchers, their icons, and links to its program.
-fn with_launchers(app: &App, all: &[App], env: &Env, mut files: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+fn with_launchers(
+    app: &App,
+    all: &[App],
+    env: &Env,
+    mut files: Vec<PathBuf>,
+    db: &LazyCell<Result<deb::Database>, impl FnOnce() -> Result<deb::Database>>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let (mine, elsewhere): (Vec<_>, Vec<_>) = app.launchers.iter().cloned().partition(|l| l.starts_with(&env.home));
     // Launchers a package owns go with the package; Flatpak and Snap clean up their own.
     let managed = |l: &Path| l.starts_with("/var/lib/") || l.starts_with(env.data.join("flatpak"));
     let mine: Vec<PathBuf> = mine.into_iter().filter(|l| !managed(l)).collect();
     let elsewhere: Vec<PathBuf> = elsewhere.into_iter().filter(|l| !managed(l)).collect();
-    let owned = deb::owners(&elsewhere);
+    let owned = match elsewhere.is_empty() {
+        true => HashMap::new(),
+        false => db.as_ref().map_or_else(|_| deb::owners(&elsewhere), |db| db.owners(&env.dpkg, &elsewhere)),
+    };
     let system = elsewhere.into_iter().filter(|l| !owned.contains_key(l)).collect();
 
     let read = |path: &PathBuf| desktop::parse(path, &std::fs::read_to_string(path).ok()?, "");
     let launchers: Vec<Launcher> = mine.iter().filter_map(read).collect();
-    let kept: Vec<Launcher> = all.iter().filter(|a| a.key != app.key).flat_map(|a| &a.launchers).filter_map(read).collect();
+    let kept: LazyCell<Vec<Launcher>, _> = LazyCell::new(|| all.iter().filter(|a| a.key != app.key).flat_map(|a| &a.launchers).filter_map(read).collect());
     for icon in launchers.iter().map(|l| l.icon.as_str()).filter(|i| !i.is_empty() && !kept.iter().any(|k| k.icon == **i)) {
         files.extend(own_icons(icon, env));
     }
