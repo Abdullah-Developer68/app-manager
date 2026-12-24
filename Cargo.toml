@@ -19,6 +19,8 @@ serde_json = "1"
 cosmic-text = { path = "vendor/cosmic-text" }
 # GPUI's renderer, changed to get the graphics device and the fonts ready while there is no window yet: see its CHANGES.md.
 gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }
+# Its Linux layer, changed to ask for the first window's surface before the window is opened: see its CHANGES.md.
+gpui_platform_linux = { path = "vendor/gpui_platform_linux" }
 
 # Dependencies never get stepped through here, so skip their debug info: it is most of the size of a GPUI target folder.
 [profile.dev]

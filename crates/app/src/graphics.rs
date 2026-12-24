@@ -13,7 +13,7 @@ const CHOSEN: &[&str] = &[SELECT, "VK_LOADER_DRIVERS_DISABLE", "VK_DRIVER_FILES"
 const ALL: &str = "APP_MANAGER_ALL_DRIVERS";
 
 /// To be called before there is a second thread.
-pub fn prepare() {
+pub fn choose_drivers() {
     if CHOSEN.iter().all(|name| std::env::var_os(name).is_none())
         && let Some(drivers) = only_drivers(Path::new("/sys/class/drm"))
     {
@@ -24,7 +24,11 @@ pub fn prepare() {
             std::env::set_var("NODEVICE_SELECT", "1");
         }
     }
-    gpui_renderer_wgpu::prepare();
+}
+
+/// Begins to make what the window will be drawn with, and calls `done` when it is there.
+pub fn prepare(done: impl FnOnce() + Send + 'static) {
+    gpui_renderer_wgpu::prepare(give_up, done);
 }
 
 /// The names of the Vulkan drivers for the one graphics chip of this computer.
@@ -40,8 +44,15 @@ fn only_drivers(drm: &Path) -> Option<&'static str> {
     }
 }
 
+/// There is no window.
+pub fn give_up(error: anyhow::Error) -> ! {
+    start_over_with_every_driver();
+    eprintln!("The window could not be opened: {error:#}");
+    std::process::exit(1);
+}
+
 /// The window could not be opened with that one driver. There are others that need no graphics chip at all.
-pub fn start_over_with_every_driver() {
+fn start_over_with_every_driver() {
     if std::env::var_os(ALL).is_some() || std::env::var_os("NODEVICE_SELECT").is_none() {
         return;
     }

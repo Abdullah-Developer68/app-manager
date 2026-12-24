@@ -155,7 +155,7 @@ features = [
 ]
 default-features = false
 
-[dev-dependencies.naga]
+[dependencies.naga]
 version = "31.0.1"
 features = ["wgsl-in"]
 
@@ -168,6 +168,7 @@ features = [
     "vulkan",
     "wgsl",
     "webgpu",
+    "naga-ir",
 ]
 default-features = false
 

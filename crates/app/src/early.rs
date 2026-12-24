@@ -13,7 +13,7 @@ use crate::{
     ui::Picture,
 };
 use app_manager_core::{App, env::Env, scan};
-use async_channel::{Receiver, bounded};
+use async_channel::{Receiver, Sender, bounded};
 use gpui::SvgRenderer;
 use std::{collections::HashMap, sync::Arc, thread};
 
@@ -26,16 +26,41 @@ pub struct Early {
     pub pane: Option<Receiver<Pane>>,
 }
 
+/// Held by the threads while they have something to find.
+pub struct Working(Sender<()>);
+
+/// To wait for them.
+#[derive(Clone)]
+pub struct Ready(Receiver<()>);
+
+pub fn ready() -> (Working, Ready) {
+    let (working, ready) = bounded(1);
+    (Working(working), Ready(ready))
+}
+
+impl Ready {
+    /// Until everything is there, or nothing should wait for it any longer.
+    pub async fn wait(self) {
+        // (nothing is ever sent: it fails when the last sender is gone, or it was closed)
+        let _ = self.0.recv().await;
+    }
+
+    pub fn stop_waiting(&self) {
+        self.0.close();
+    }
+}
+
 impl Early {
-    pub fn begin(env: &Env, prefs: &Prefs) -> Self {
+    pub fn begin(env: &Env, prefs: &Prefs, working: Working) -> Self {
         let (send_apps, apps) = bounded(1);
         let (send_pictures, pictures) = bounded(1);
         let (send_desktop, desktop) = bounded(1);
         let (send_theme, theme) = bounded(1);
         let (send_pane, pane) = bounded(1);
         let (its_env, appearance, glass) = (env.clone(), prefs.appearance, prefs.glass);
+        let its_part = working.0.clone();
         thread::spawn(move || {
-            let env = its_env;
+            let (env, _working) = (its_env, its_part);
             let desktop = Desktop::read(&env);
             let dark = appearance.is_dark(desktop.dark);
             let _ = send_theme.send_blocking(desktop.icon_theme.clone());
@@ -49,6 +74,7 @@ impl Early {
         });
         let env = env.clone();
         thread::spawn(move || {
+            let _working = working;
             let apps = scan::scan_with(&env, || theme.recv_blocking().unwrap_or_default());
             let icons: Vec<_> = apps.iter().filter_map(|a| Some((a.key.clone(), a.icon.clone()?))).collect();
             let _ = send_apps.send_blocking(apps);
