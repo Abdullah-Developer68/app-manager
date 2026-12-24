@@ -53,7 +53,7 @@ impl Icons {
         folders.extend(env.data_dirs.iter().map(|d| d.join("pixmaps")).filter(|d| d.is_dir()));
         let state = folders.iter().fold(State::of(&folders), |state, folder| state.and(folder.to_string_lossy()));
         let known = kept::read(env, KEPT, &state).unwrap_or_default();
-        let entry = |line: &str| line.split_once('\t').map(|(name, path)| (name.to_owned(), Some(PathBuf::from(path)).filter(|_| !path.is_empty())));
+        let entry = |line: &str| line.split_once('\t').map(|(name, path)| (name.to_owned(), (!path.is_empty()).then(|| PathBuf::from(path))));
         let known = known.lines().filter_map(entry).collect();
         Self { folders, known: RefCell::new(known), state, news: Cell::new(false) }
     }

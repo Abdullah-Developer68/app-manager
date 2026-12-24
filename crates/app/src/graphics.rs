@@ -36,12 +36,22 @@ fn only_drivers(drm: &Path) -> Option<&'static str> {
     let entries = std::fs::read_dir(drm).ok()?.flatten();
     let mut chips = entries.filter(|e| e.file_name().to_string_lossy().starts_with("renderD"));
     let chip = chips.next().filter(|_| chips.next().is_none())?;
-    match chip.path().join("device/driver").canonicalize().ok()?.file_name()?.to_str()? {
-        "i915" | "xe" => Some("*intel*"),
+    let device = chip.path().join("device");
+    match device.join("driver").canonicalize().ok()?.file_name()?.to_str()? {
+        "i915" | "xe" => {
+            let id = std::fs::read_to_string(device.join("device")).unwrap_or_default();
+            Some(if is_recent_intel(id.trim()) { "*intel_icd*" } else { "*intel*" })
+        }
         "amdgpu" | "radeon" => Some("*radeon*,*amd*"),
         "nvidia" => Some("*nvidia*"),
         _ => None,
     }
+}
+
+/// Up to Broadwell, of 2015, they have another driver than those that came later. Which of the two it is shows in how the numbers begin.
+fn is_recent_intel(id: &str) -> bool {
+    let number = id.strip_prefix("0x").and_then(|id| u16::from_str_radix(id, 16).ok());
+    number.is_some_and(|number| !matches!(number >> 8, 0x01 | 0x04 | 0x0a | 0x0c | 0x0d | 0x0f | 0x16 | 0x22))
 }
 
 /// There is no window.
@@ -78,7 +88,11 @@ mod tests {
         assert_eq!(only_drivers(&dir), None, "no such folder");
         chip("renderD128", "i915");
         fs::create_dir_all(dir.join("card1")).unwrap();
-        assert_eq!(only_drivers(&dir), Some("*intel*"));
+        assert_eq!(only_drivers(&dir), Some("*intel*"), "of which age is not known");
+        for (id, drivers) in [("0x46a8\n", "*intel_icd*"), ("0x1912\n", "*intel_icd*"), ("0x1616\n", "*intel*"), ("0x0416\n", "*intel*"), ("", "*intel*")] {
+            fs::write(dir.join("renderD128/device/device"), id).unwrap();
+            assert_eq!(only_drivers(&dir), Some(drivers), "{id}");
+        }
         chip("renderD129", "nvidia");
         assert_eq!(only_drivers(&dir), None, "two chips");
         fs::remove_dir_all(dir.join("renderD128")).unwrap();

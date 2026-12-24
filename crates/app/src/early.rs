@@ -14,7 +14,7 @@ use crate::{
 };
 use app_manager_core::{App, env::Env, scan};
 use async_channel::{Receiver, Sender, bounded};
-use gpui::SvgRenderer;
+use gpui::{SharedString, SvgRenderer};
 use std::{collections::HashMap, sync::Arc, thread};
 
 pub struct Early {
@@ -51,7 +51,7 @@ impl Ready {
 }
 
 impl Early {
-    pub fn begin(env: &Env, prefs: &Prefs, working: Working) -> Self {
+    pub fn begin(env: &Env, prefs: &Prefs, tell_font: Sender<SharedString>, working: Working) -> Self {
         let (send_apps, apps) = bounded(1);
         let (send_pictures, pictures) = bounded(1);
         let (send_desktop, desktop) = bounded(1);
@@ -63,11 +63,13 @@ impl Early {
             let (env, _working) = (its_env, its_part);
             let desktop = Desktop::read(&env);
             let dark = appearance.is_dark(desktop.dark);
+            let _ = tell_font.send_blocking(desktop.font.clone());
             let _ = send_theme.send_blocking(desktop.icon_theme.clone());
             let _ = send_desktop.send_blocking(desktop);
             if glass == Glass::Frosted {
                 let shadow = 2 * f32::from(SHADOW) as u32;
                 if let Some(pane) = Pane::for_opening(&env, dark, (WINDOW_SIZE.0 - shadow, WINDOW_SIZE.1 - shadow)) {
+                    gpui_renderer_wgpu::prepare_image(&pane.image);
                     let _ = send_pane.send_blocking(pane);
                 }
             }

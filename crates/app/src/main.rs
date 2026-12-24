@@ -8,6 +8,7 @@ mod fonts;
 mod glass;
 mod graphics;
 mod icons;
+mod letters;
 mod list;
 mod notices;
 mod prefs;
@@ -19,8 +20,9 @@ mod ui;
 mod updates;
 
 use app_manager_core::{env::Env, former};
-use gpui_platform_linux::FirstWindow;
 use gpui::{App, Bounds, KeyBinding, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions, prelude::*, px, size};
+use gpui_platform_linux::FirstWindow;
+use std::time::Duration;
 
 const USAGE: &str = "App Manager: see, update and delete the applications on this computer.
 
@@ -47,6 +49,8 @@ fn main() {
     let window = FirstWindow { title: title.into(), app_id: app_id.into(), size: window_size, min_size, own_decorations: true };
     gpui_platform_linux::announce_first_window(window);
     cosmic_text::set_system_font_loader(fonts::load);
+    letters::keep();
+    let tell_font = letters::expect();
     let application = gpui_platform::application().with_assets(assets::Assets);
     let env = Env::system();
     let (working, ready) = early::ready();
@@ -56,7 +60,8 @@ fn main() {
     });
     former::take_over(&env);
     let prefs = prefs::Prefs::load(&env);
-    let early = early::Early::begin(&env, &prefs, working);
+    let early = early::Early::begin(&env, &prefs, tell_font, working);
+    let its_env = env.clone();
     application.run(move |cx: &mut App| {
         cx.bind_keys(text_input::bindings());
         cx.bind_keys([
@@ -90,8 +95,12 @@ fn main() {
             if let Err(error) = opened.await {
                 graphics::give_up(error);
             }
+            // By then the window shows what the next one will begin with.
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            cx.background_spawn(async move { letters::save(&its_env) }).await;
         })
         .detach();
         cx.activate(true);
     });
+    letters::save(&Env::system());
 }

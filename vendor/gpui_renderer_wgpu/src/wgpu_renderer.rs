@@ -2415,6 +2415,7 @@ impl WgpuHeadlessRenderer {
             atlas,
             target_format,
             wgpu::CompositeAlphaMode::Opaque,
+            None,
         );
 
         Ok(Self {
@@ -2746,6 +2747,10 @@ impl RenderingParameters {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipelines::{
+        STORAGE_BUFFER_SHADERS, SUBPIXEL_STORAGE_BUFFER_SHADERS, SUBPIXEL_WEBGL_SHADERS,
+        WEBGL_SHADERS,
+    };
     use gpui::{
         BorderStyle, ColorSpace, ContentMask, Corners, Edges, Hsla, MonochromeSprite, PathCurve,
         PathPaint, PathTile, Point, PolychromeSprite, Quad, Shadow, Size, SubpixelSprite,

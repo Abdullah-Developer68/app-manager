@@ -623,22 +623,29 @@ impl Manager {
         let settle = if self.pane.is_some() { 90 } else { 0 };
         self.pane_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(settle)).await;
-            let made = cx
+            let (made, unused) = cx
                 .background_spawn(async move {
                     let early = match (ready, early) {
                         (None, Some(early)) => early.recv().await.ok(),
                         (ready, _) => ready,
                     };
                     if let Some(pane) = early.as_ref().filter(|pane| fits(pane)) {
-                        return Some((pane.wallpaper.clone(), pane.image.clone()));
+                        return (Some((pane.wallpaper.clone(), pane.image.clone())), None);
                     }
+                    let unused = early.as_ref().map(|pane| pane.image.clone());
                     let loaded = loaded.or(early.filter(|pane| pane.dark == dark).map(|pane| pane.wallpaper));
-                    let wallpaper = loaded.or_else(|| Wallpaper::load(&env, dark).map(Arc::new))?;
-                    let pane = glass::render(&wallpaper, wanted.0, wanted.1, WINDOW_RADIUS.into(), dark);
-                    Some((wallpaper, pane))
+                    let made = loaded.or_else(|| Wallpaper::load(&env, dark).map(Arc::new)).map(|wallpaper| {
+                        let pane = glass::render(&wallpaper, wanted.0, wanted.1, WINDOW_RADIUS.into(), dark);
+                        (wallpaper, pane)
+                    });
+                    (made, unused)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                // (it is in the graphics memory already)
+                if let Some(unused) = unused {
+                    cx.drop_image(unused, None);
+                }
                 let old = this.pane.take();
                 if let Some((wallpaper, pane)) = made {
                     (this.wallpaper, this.pane) = (Some(wallpaper), Some(pane));

@@ -183,6 +183,21 @@ impl WgpuAtlas {
         self.state.lock().backend.flush_uploads();
     }
 
+    /// Uploads only what has a texture to itself. In the others, everything that comes before the first frame is
+    /// better uploaded at once.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn upload_large(&self) {
+        let mut state = self.state.lock();
+        let textures = &mut state.backend;
+        let is_large = |id| textures.storage.get(id).is_some_and(|texture| texture.dedicated);
+        let (large, rest) = std::mem::take(&mut textures.pending_uploads)
+            .into_iter()
+            .partition(|((id, _), _)| is_large(*id));
+        textures.pending_uploads = large;
+        textures.flush_uploads();
+        textures.pending_uploads = rest;
+    }
+
     pub fn take_dropped_textures(&self) -> bool {
         std::mem::take(&mut self.state.lock().backend.dropped_textures)
     }
@@ -1095,8 +1110,9 @@ mod tests {
                 .storage
                 .get(wide_tile.texture_id)
                 .context("wide texture should exist")?;
-            assert_eq!(wide_texture.texture.width(), 1400);
-            assert_eq!(wide_texture.texture.height(), 300);
+            let wide_texture = &wide_texture.gpu.as_ref().context("no texture")?.texture;
+            assert_eq!(wide_texture.width(), 1400);
+            assert_eq!(wide_texture.height(), 300);
         }
 
         assert!(!atlas.take_dropped_textures());

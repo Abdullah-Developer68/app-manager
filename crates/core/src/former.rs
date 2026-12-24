@@ -5,13 +5,16 @@ use crate::{env::Env, scale};
 const OLD: &str = "app-terminator";
 const NEW: &str = "app-manager";
 
-/// Moves the settings and the font list, and points the launchers with a display scale at the script under its new name.
+/// Moves the settings, and points the launchers with a display scale at the script under its new name.
 pub fn take_over(env: &Env) {
-    for folder in [&env.config, &env.cache] {
-        let (old, new) = (folder.join(OLD), folder.join(NEW));
-        if old.is_dir() && !new.exists() {
-            let _ = std::fs::rename(old, new);
-        }
+    let (old, new) = (env.config.join(OLD), env.config.join(NEW));
+    if old.is_dir() && !new.exists() {
+        let _ = std::fs::rename(old, new);
+    }
+    // (the list of fonts it kept is written in another way now)
+    let old = env.cache.join(OLD);
+    if std::fs::remove_file(old.join("fonts.json")).is_ok() {
+        let _ = std::fs::remove_dir(old);
     }
     let old = env.data.join(OLD);
     // The script goes last: as long as a launcher could not be changed, it still needs it.
@@ -42,7 +45,7 @@ mod tests {
         let env = &home.env;
         home.file(".config/app-terminator/settings.json", b"{}");
         home.file(".cache/app-terminator/fonts.json", b"old");
-        home.file(".cache/app-manager/fonts.json", b"new");
+        home.file(".cache/app-manager/fonts", b"new");
         let script = home.file(".local/share/app-terminator/scaled", b"#!/bin/sh\n");
         let lead = format!("{} 100 app -- ", script.display());
         let text = format!("[Desktop Entry]\nX-AppTerminator-DBusActivatable=false\nType=Application\nName=Game\nExec={lead}/usr/bin/env A=1 \"/h/Game\"\n");
@@ -68,7 +71,8 @@ mod tests {
         }
         assert!(env.data.join("app-manager/scaled").is_file() && !env.data.join("app-terminator").exists());
         assert!(env.config.join("app-manager/settings.json").is_file() && !env.config.join("app-terminator").exists());
-        assert_eq!(std::fs::read(env.cache.join("app-manager/fonts.json")).unwrap(), b"new", "what is there already stays");
+        assert_eq!(std::fs::read(env.cache.join("app-manager/fonts")).unwrap(), b"new", "what is there already stays");
+        assert!(!env.cache.join("app-terminator").exists());
         assert_eq!(changed(&other), before);
         take_over(env);
     }

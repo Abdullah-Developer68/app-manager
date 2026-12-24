@@ -1,3 +1,4 @@
+use crate::kept_glyphs;
 use anyhow::{Context as _, Ok, Result};
 use cosmic_text::{
     Attrs, AttrsList, Ellipsize, Family, Font as CosmicTextFont,
@@ -27,6 +28,15 @@ use swash::{
 use unicode_segmentation::UnicodeSegmentation;
 
 pub struct CosmicTextSystem(Later);
+
+type Expected = Box<dyn FnOnce() -> Vec<Font> + Send>;
+static EXPECTED: Mutex<Option<Expected>> = Mutex::new(None);
+
+/// Which fonts will be used first. They are opened while the program can still do something else, on
+/// the thread that finds the installed ones, which also calls `fonts` and may have to wait for it.
+pub fn expect_fonts(fonts: impl FnOnce() -> Vec<Font> + Send + 'static) {
+    *EXPECTED.lock() = Some(Box::new(fonts));
+}
 
 /// The state, made on a thread of its own: finding the installed fonts takes a while, in which the
 /// program can go on until it needs them.
@@ -123,6 +133,7 @@ struct CosmicTextSystemState {
 
 impl CosmicTextSystemState {
     fn new(font_system: FontSystem, system_font_fallback: String) -> Self {
+        kept_glyphs::load();
         Self {
             font_system,
             scratch: ShapeBuffer::default(),
@@ -137,6 +148,16 @@ impl CosmicTextSystemState {
     }
 }
 
+/// See [`kept_glyphs`]. Fonts the program brings itself are not in a file.
+fn kept_font(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb::ID) -> Option<u32> {
+    let face = db.face(id)?;
+    match &face.source {
+        cosmic_text::fontdb::Source::File(file)
+        | cosmic_text::fontdb::Source::SharedFile(file, _) => kept_glyphs::font(file, face.index),
+        cosmic_text::fontdb::Source::Binary(_) => None,
+    }
+}
+
 struct LoadedFont {
     font: Arc<CosmicTextFont>,
     features: CosmicFontFeatures,
@@ -144,6 +165,8 @@ struct LoadedFont {
     /// resolved at load time so `layout_line` shares one chain across faces.
     /// `Arc` keeps clone cheap on the per-run hot path.
     user_fallback_chain: Arc<[(FontId, SharedString)]>,
+    /// The number its glyphs are kept under, see [`kept_glyphs`].
+    kept: Option<u32>,
 }
 
 struct FontMatchProperties {
@@ -207,7 +230,15 @@ impl CosmicTextSystem {
     pub fn new(system_font_fallback: &str) -> Self {
         let fallback = system_font_fallback.to_string();
         Self(Later::new(move || {
-            CosmicTextSystemState::new(FontSystem::new(), fallback)
+            let mut state = CosmicTextSystemState::new(FontSystem::new(), fallback);
+            if let Some(fonts) = EXPECTED.lock().take() {
+                for font in fonts() {
+                    if let Result::Ok(font_id) = state.font_id(&font) {
+                        state.prewarm_fonts(&[font_id]);
+                    }
+                }
+            }
+            state
         }))
     }
 
@@ -247,24 +278,7 @@ impl PlatformTextSystem for CosmicTextSystem {
     }
 
     fn font_id(&self, font: &Font) -> Result<FontId> {
-        let mut state = self.0.write();
-        let key = FontKey::new(
-            font.family.clone(),
-            font.features.clone(),
-            font.fallbacks.clone(),
-        );
-        let candidates = if let Some(font_ids) = state.font_ids_by_family_cache.get(&key) {
-            font_ids.as_slice()
-        } else {
-            let font_ids =
-                state.load_family(&font.family, &font.features, font.fallbacks.as_ref())?;
-            state.font_ids_by_family_cache.insert(key.clone(), font_ids);
-            state.font_ids_by_family_cache[&key].as_ref()
-        };
-
-        let ix = find_best_match(font, candidates, &state)?;
-
-        Ok(candidates[ix])
+        self.0.write().font_id(font)
     }
 
     fn prewarm_fonts(&self, font_ids: &[FontId]) {
@@ -366,6 +380,26 @@ impl CosmicTextSystemState {
             features: loaded_font.features.clone(),
             fallback_chain: Arc::clone(&loaded_font.user_fallback_chain),
         })
+    }
+
+    fn font_id(&mut self, font: &Font) -> Result<FontId> {
+        let key = FontKey::new(
+            font.family.clone(),
+            font.features.clone(),
+            font.fallbacks.clone(),
+        );
+        let candidates = if let Some(font_ids) = self.font_ids_by_family_cache.get(&key) {
+            font_ids.as_slice()
+        } else {
+            let font_ids =
+                self.load_family(&font.family, &font.features, font.fallbacks.as_ref())?;
+            self.font_ids_by_family_cache.insert(key.clone(), font_ids);
+            self.font_ids_by_family_cache[&key].as_ref()
+        };
+
+        let ix = find_best_match(font, candidates, self)?;
+
+        Ok(candidates[ix])
     }
 
     fn prewarm_fonts(&mut self, font_ids: &[FontId]) {
@@ -493,10 +527,11 @@ impl CosmicTextSystemState {
             let font_id = FontId(self.loaded_fonts.len());
             loaded_font_ids.push(font_id);
             self.loaded_fonts.push(LoadedFont {
+                has_color_glyphs: has_color_glyphs(self.font_system.db(), &font),
                 font,
                 features: cosmic_features.clone(),
-                has_color_glyphs: has_color_glyphs(self.font_system.db(), database_id),
                 user_fallback_chain: Arc::clone(&user_fallback_chain),
+                kept: kept_font(self.font_system.db(), database_id),
             });
             self.loaded_font_ids_by_key.insert(key, font_id);
         }
@@ -522,14 +557,21 @@ impl CosmicTextSystemState {
     }
 
     fn raster_bounds(&mut self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+        let kept = self.loaded_font(params.font_id).kept;
+        if let Some(bounds) = kept_glyphs::bounds(kept, params) {
+            return Ok(bounds);
+        }
         let Some(image) = self.render_glyph_image(params)? else {
+            kept_glyphs::add(kept, params, Bounds::default(), &[]);
             return Ok(Bounds::default());
         };
         let bounds = Bounds {
             origin: point(image.placement.left.into(), (-image.placement.top).into()),
             size: size(image.placement.width.into(), image.placement.height.into()),
         };
-        if !bounds.is_zero() {
+        if bounds.is_zero() {
+            kept_glyphs::add(kept, params, bounds, &[]);
+        } else {
             self.pending_glyph_images.insert(params.clone(), image);
         }
         Ok(bounds)
@@ -544,6 +586,10 @@ impl CosmicTextSystemState {
         if glyph_bounds.size.width.0 == 0 || glyph_bounds.size.height.0 == 0 {
             anyhow::bail!("glyph bounds are empty");
         }
+        let kept = self.loaded_font(params.font_id).kept;
+        if let Some(picture) = kept_glyphs::picture(kept, params) {
+            return Ok((glyph_bounds.size, picture));
+        }
 
         let mut image = match self.pending_glyph_images.remove(params) {
             Some(image) => image,
@@ -551,25 +597,25 @@ impl CosmicTextSystemState {
                 .render_glyph_image(params)?
                 .context("no glyph image for nonempty raster bounds")?,
         };
-        let bitmap_size = glyph_bounds.size;
-        match image.content {
+        let picture = match image.content {
             swash::scale::image::Content::Color | swash::scale::image::Content::SubpixelMask => {
                 // Convert from RGBA to BGRA.
                 for pixel in image.data.chunks_exact_mut(4) {
                     pixel.swap(0, 2);
                 }
-                Ok((bitmap_size, image.data))
+                image.data
             }
             swash::scale::image::Content::Mask => {
                 if params.subpixel_rendering {
                     // We must always return RGBA data when subpixel rendering is requested.
-                    let expanded = image.data.iter().flat_map(|&a| [a, a, a, a]).collect();
-                    Ok((bitmap_size, expanded))
+                    image.data.iter().flat_map(|&a| [a, a, a, a]).collect()
                 } else {
-                    Ok((bitmap_size, image.data))
+                    image.data
                 }
             }
-        }
+        };
+        kept_glyphs::add(kept, params, glyph_bounds, &picture);
+        Ok((glyph_bounds.size, picture))
     }
 
     fn render_glyph_image(
@@ -638,10 +684,11 @@ impl CosmicTextSystemState {
                 .context("failed to get fallback font from cosmic-text font system")?;
             let font_id = FontId(self.loaded_fonts.len());
             self.loaded_fonts.push(LoadedFont {
+                has_color_glyphs: has_color_glyphs(self.font_system.db(), &font),
                 font,
                 features: CosmicFontFeatures::new(),
-                has_color_glyphs: has_color_glyphs(self.font_system.db(), id),
                 user_fallback_chain: Arc::from(Vec::new()),
+                kept: kept_font(self.font_system.db(), id),
             });
 
             Ok(font_id)
@@ -1242,16 +1289,14 @@ fn face_info_into_properties(
     }
 }
 
-fn has_color_glyphs(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb::ID) -> bool {
-    db.with_face_data(id, |data, face_index| {
-        ttf_parser::Face::parse(data, face_index)
-            .map(|face| {
-                let tables = face.tables();
-                tables.colr.is_some() || tables.cbdt.is_some() || tables.sbix.is_some()
-            })
-            .unwrap_or(false)
-    })
-    .unwrap_or(false)
+fn has_color_glyphs(db: &cosmic_text::fontdb::Database, font: &CosmicTextFont) -> bool {
+    let index = db.face(font.id()).map_or(0, |face| face.index);
+    ttf_parser::Face::parse(font.data(), index)
+        .map(|face| {
+            let tables = face.tables();
+            tables.colr.is_some() || tables.cbdt.is_some() || tables.sbix.is_some()
+        })
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -1399,10 +1444,10 @@ mod tests {
                 let backend = platform_text_system.0.read();
                 let deadline = Instant::now() + Duration::from_secs(5);
                 let cold = scope.spawn(|| text_system.resolve_font(&cached.clone().bold()));
-                while !platform_text_system.0.is_locked_exclusive() && Instant::now() < deadline {
+                while !platform_text_system.0.state().is_locked_exclusive() && Instant::now() < deadline {
                     thread::yield_now();
                 }
-                let cold_waiting = platform_text_system.0.is_locked_exclusive();
+                let cold_waiting = platform_text_system.0.state().is_locked_exclusive();
                 let warm = scope.spawn(|| sender.send(text_system.resolve_font(&cached)));
                 let result =
                     receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()));

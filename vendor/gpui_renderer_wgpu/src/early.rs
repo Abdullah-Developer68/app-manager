@@ -9,9 +9,11 @@
 //! then does not wait for any of this until there is something to draw.
 
 use crate::{WgpuAtlas, WgpuContext, WgpuRenderer, WgpuSurfaceConfig, pipelines::Shaders, wgpu_renderer::WgpuRendererCore};
+use gpui::{AtlasKey, PlatformAtlas as _, RenderImage, RenderImageParams};
 use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use std::{
+    borrow::Cow,
     sync::{
         Arc,
         mpsc::{Receiver, Sender, channel},
@@ -95,6 +97,15 @@ pub unsafe fn prepare_window<W: HasWindowHandle + HasDisplayHandle>(window: &W, 
     }
 }
 
+/// Has an image ready for the first frame that shows it. Copying a large one takes a while.
+pub fn prepare_image(image: &RenderImage) {
+    let atlas = PREPARING.lock().as_ref().map(|preparing| Arc::clone(&preparing.atlas));
+    if let (Some(atlas), Some(bytes)) = (atlas, image.as_bytes(0)) {
+        let key = AtlasKey::from(RenderImageParams { image_id: image.id, frame_index: 0 });
+        let _ = atlas.get_or_insert_with(key, &mut || Ok(Some((image.size(0), Cow::Borrowed(bytes)))));
+    }
+}
+
 /// The window will not be opened after all.
 pub fn forget_window() {
     let preparing = PREPARING.lock().take_if(|preparing| preparing.window.is_some());
@@ -152,15 +163,40 @@ fn make(atlas: &Arc<WgpuAtlas>, told: &Receiver<Window>) -> Option<Early> {
     let adapter = adapters.pop().filter(|_| adapters.is_empty())?;
     let context = gpui::block_on(WgpuContext::for_adapter(instance, adapter)).ok()?;
     let (core, surface, atlas_kept) = std::thread::scope(|scope| {
+        let atlas_kept = scope.spawn(|| {
+            let kept = atlas.connect(&context);
+            atlas.upload_large();
+            warm(&context);
+            kept
+        });
         let core = scope.spawn(|| {
             let shaders = shaders.and_then(|reading| reading.join().ok());
             WgpuRendererCore::new(&context, Arc::clone(atlas), FORMAT, ALPHA_MODE, shaders)
         });
         let surface = told.recv().ok().and_then(|window| fit(&context, window));
-        let atlas_kept = atlas.connect(&context);
-        core.join().ok().map(|core| (core, surface, atlas_kept))
+        let made = (core.join().ok()?, surface, atlas_kept.join().ok()?);
+        // (takes back what is done with, without waiting for it)
+        let _ = context.device.poll(wgpu::PollType::Poll);
+        Some(made)
     })?;
     Some(Early { context, core, surface, atlas_kept })
+}
+
+/// The driver takes its time for the first command buffers. Those of a frame are used again once the device is done with them, so it gets
+/// a few that do nothing.
+fn warm(context: &WgpuContext) {
+    let nothing = context.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("nothing"),
+        size: 4,
+        usage: wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let commands = [(); 3].map(|()| {
+        let mut encoder = context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.clear_buffer(&nothing, 0, None);
+        encoder.finish()
+    });
+    context.queue.submit(commands);
 }
 
 fn fit(context: &WgpuContext, window: Window) -> Option<EarlySurface> {

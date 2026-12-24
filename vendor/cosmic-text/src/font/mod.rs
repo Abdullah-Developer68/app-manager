@@ -46,6 +46,9 @@ struct FontMonospaceFallback {
     unicode_codepoints: Vec<u32>,
 }
 
+/// The content of a font file.
+pub type FontBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
+
 /// A font
 pub struct Font {
     #[cfg(feature = "swash")]
@@ -119,19 +122,14 @@ impl Font {
 }
 
 impl Font {
-    pub fn new(db: &fontdb::Database, id: fontdb::ID, weight: fontdb::Weight) -> Option<Self> {
+    /// `data` is the content of the file the face is in.
+    pub fn new(
+        db: &fontdb::Database,
+        id: fontdb::ID,
+        weight: fontdb::Weight,
+        data: FontBytes,
+    ) -> Option<Self> {
         let info = db.face(id)?;
-
-        let data = match &info.source {
-            fontdb::Source::Binary(data) => Arc::clone(data),
-            #[cfg(feature = "std")]
-            fontdb::Source::File(path) => {
-                log::warn!("Unsupported fontdb Source::File('{}')", path.display());
-                return None;
-            }
-            #[cfg(feature = "std")]
-            fontdb::Source::SharedFile(_path, data) => Arc::clone(data),
-        };
 
         // It's a bit unfortunate but we need to parse the data into a `FontRef`
         // twice--once to construct the HarfRust `ShaperInstance` and

@@ -98,6 +98,26 @@ impl FontMatchKey {
     }
 }
 
+/// The contents of the file of a face. [`fontdb::Database::make_shared_face_data`] compares its path with that of every other face to
+/// find those in the same file, which takes longer than all the rest when there are thousands.
+#[cfg(feature = "std")]
+fn open(files: &mut HashMap<std::path::PathBuf, super::FontBytes>, face: &FaceInfo) -> Option<super::FontBytes> {
+    match &face.source {
+        fontdb::Source::Binary(data) | fontdb::Source::SharedFile(_, data) => Some(Arc::clone(data)),
+        fontdb::Source::File(path) => {
+            if let Some(data) = files.get(path) {
+                return Some(Arc::clone(data));
+            }
+            let mut alone = fontdb::Database::new();
+            let id = alone.push_face_info(face.clone());
+            // Safety: as for all fonts here, the file must not be changed in place while it is open.
+            let (data, _) = unsafe { alone.make_shared_face_data(id) }?;
+            files.insert(path.clone(), Arc::clone(&data));
+            Some(data)
+        }
+    }
+}
+
 struct FontCachedCodepointSupportInfo {
     supported: Vec<u32>,
     not_supported: Vec<u32>,
@@ -167,6 +187,10 @@ pub struct FontSystem {
 
     /// What is known so far about the weights of the fonts in the database.
     weight_axes: WeightAxes,
+
+    /// The font files that are open.
+    #[cfg(feature = "std")]
+    font_files: HashMap<std::path::PathBuf, super::FontBytes>,
 
     /// Cache for loaded fonts from the database.
     font_cache: HashMap<(fontdb::ID, fontdb::Weight), Option<Arc<Font>>>,
@@ -295,6 +319,8 @@ impl FontSystem {
             monospace_font_ids,
             per_script_monospace_font_ids,
             weight_axes: WeightAxes::default(),
+            #[cfg(feature = "std")]
+            font_files: HashMap::default(),
             font_cache: HashMap::default(),
             font_matches_cache: HashMap::default(),
             font_codepoint_support_info_cache: HashMap::default(),
@@ -339,10 +365,10 @@ impl FontSystem {
             .entry((id, weight))
             .or_insert_with(|| {
                 #[cfg(feature = "std")]
-                unsafe {
-                    self.db.make_shared_face_data(id);
-                }
-                if let Some(font) = Font::new(&self.db, id, weight) {
+                let data = open(&mut self.font_files, self.db.face(id)?)?;
+                #[cfg(not(feature = "std"))]
+                let fontdb::Source::Binary(data) = self.db.face(id)?.source.clone();
+                if let Some(font) = Font::new(&self.db, id, weight, data) {
                     Some(Arc::new(font))
                 } else {
                     log::warn!(

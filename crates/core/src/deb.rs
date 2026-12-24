@@ -397,12 +397,38 @@ pub struct Simulation {
 }
 
 pub fn simulate(package: &str, purge: bool) -> Result<Simulation> {
+    ask_apt(package, purge, &[])
+}
+
+/// What [`simulate`] says about removing `package`, usually much sooner.
+///
+/// Most of the time apt takes goes into the catalogue of everything that could be installed. It only matters when something else needs
+/// the package: then apt may bring in a replacement for it. So first apt is asked without the catalogue, and when nothing but the package
+/// itself would go, that is the answer.
+pub fn foresee(package: &str) -> Result<Simulation> {
+    const NO_CATALOGUE: &[&str] = &[
+        "Dir::State::lists=/dev/null/none",
+        "Dir::Etc::sourcelist=/dev/null",
+        "Dir::Etc::sourceparts=/dev/null",
+        // (the prepared copies of it are not read, and those made here are not kept)
+        "Dir::Cache::pkgcache=",
+        "Dir::Cache::srcpkgcache=",
+    ];
+    match ask_apt(package, false, NO_CATALOGUE) {
+        Ok(alone) if alone.install.is_empty() && alone.remove.len() == 1 => Ok(alone),
+        _ => simulate(package, false),
+    }
+}
+
+fn ask_apt(package: &str, purge: bool, options: &[&str]) -> Result<Simulation> {
     if !valid_name(package) {
         bail!("“{package}” is not a package name");
     }
     let out = Command::new("apt-get")
         .env("LC_ALL", "C")
-        .args(["-s", "-o", "Debug::NoLocking=1", if purge { "purge" } else { "remove" }, "--", package])
+        .args(["-s", "-o", "Debug::NoLocking=1"])
+        .args(options.iter().flat_map(|option| ["-o", option]))
+        .args([if purge { "purge" } else { "remove" }, "--", package])
         .output()
         .context("running apt-get")?;
     if !out.status.success() {
