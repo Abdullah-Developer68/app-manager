@@ -12,6 +12,8 @@ pub mod env;
 pub mod flatpak;
 pub mod former;
 pub mod icons;
+pub mod installed;
+pub mod kept;
 pub mod leftovers;
 pub mod plan;
 pub mod remove;
@@ -31,7 +33,7 @@ use std::{
 
 /// `work` on each of `items`, by several threads at once; the results are in the order of the items. For reading many small files: most of
 /// the time goes into waiting for the disk, so there are more threads than processors.
-pub fn side_by_side<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub fn side_by_side<'a, T: Sync, R: Send>(items: &'a [T], work: impl Fn(&'a T) -> R + Sync) -> Vec<R> {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get() * 2).clamp(4, 16).min(items.len());
     let next = AtomicUsize::new(0);
     let share = || {

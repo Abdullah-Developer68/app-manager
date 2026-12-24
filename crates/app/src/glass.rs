@@ -1,9 +1,19 @@
 //! The window's glass: the wallpaper blurred, bent along the rim and lit from the top left. Made once per window size, off the main thread.
 
-use app_manager_core::scan::setting;
+use crate::theme::WINDOW_RADIUS;
+use app_manager_core::{
+    env::Env,
+    kept::{self, State},
+    scan::settings,
+};
 use gpui::{DevicePixels, RenderImage, SvgRenderer, SvgSize};
 use image::{Frame, RgbaImage, imageops};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 /// How far in from the edge the pane is curved, in pixels.
 const RIM: f32 = 30.;
@@ -12,38 +22,97 @@ const WORK: u32 = 480;
 
 type Rgb = [f32; 3];
 
+/// The desktop's wallpaper, as small as it is worked on.
 pub struct Wallpaper {
-    pixels: Vec<Rgb>,
+    pixels: Vec<[u8; 3]>,
     width: usize,
     height: usize,
 }
 
+/// The glass of a window of this size, and what it was made from.
+pub struct Pane {
+    pub dark: bool,
+    pub size: (u32, u32),
+    pub wallpaper: Arc<Wallpaper>,
+    pub image: Arc<RenderImage>,
+}
+
+const KEPT: &str = "glass";
+
+impl Pane {
+    /// The glass for a window that opens with this size, or `None` when the desktop has no wallpaper that can be read. It is kept for the
+    /// next time, because reading a big wallpaper can take half a second.
+    pub fn for_opening(env: &Env, dark: bool, size: (u32, u32)) -> Option<Self> {
+        let path = wallpaper_file(env, dark)?;
+        let state = State::of([&path]).and(path.to_string_lossy()).and(format!("{dark} {size:?}"));
+        kept::open(env, KEPT, &state).and_then(|file| Self::read(file, dark, size)).or_else(|| {
+            let wallpaper = Arc::new(Wallpaper::read(&path)?);
+            let image = render(&wallpaper, size.0, size.1, WINDOW_RADIUS.into(), dark);
+            let sides = [wallpaper.width as u32, wallpaper.height as u32].map(u32::to_le_bytes);
+            kept::write(env, KEPT, &state, &[sides.as_flattened(), wallpaper.pixels.as_flattened(), image.as_bytes(0)?]);
+            Some(Self { dark, size, wallpaper, image })
+        })
+    }
+
+    fn read(mut file: File, dark: bool, size: (u32, u32)) -> Option<Self> {
+        let mut take = |length: usize| {
+            let mut bytes = vec![0; length];
+            file.read_exact(&mut bytes).ok().map(|()| bytes)
+        };
+        let sides = take(8)?;
+        let [width, height] = [0, 4].map(|at| u32::from_le_bytes(std::array::from_fn(|i| sides[at + i])) as usize);
+        if width > WORK as usize || height > 2 * WORK as usize {
+            return None;
+        }
+        let pixels = take(width * height * 3)?.as_chunks().0.to_vec();
+        let image = RgbaImage::from_raw(size.0, size.1, take((size.0 * size.1 * 4) as usize)?)?;
+        let wallpaper = Arc::new(Wallpaper { pixels, width, height });
+        Some(Self { dark, size, wallpaper, image: Arc::new(RenderImage::new(vec![Frame::new(image)])) })
+    }
+}
+
+/// Where the wallpaper is.
+fn wallpaper_file(env: &Env, dark: bool) -> Option<PathBuf> {
+    let settings = settings(env, "org.gnome.desktop.background");
+    let get = |key: &str| settings.get(key).filter(|uri| !uri.is_empty());
+    let uri = get(if dark { "picture-uri-dark" } else { "picture-uri" }).or_else(|| get("picture-uri"))?;
+    Some(PathBuf::from(percent_decode(uri.strip_prefix("file://").unwrap_or(uri))))
+}
+
 impl Wallpaper {
     /// The desktop's wallpaper, or `None` when it has none that can be read.
-    pub fn load(dark: bool) -> Option<Self> {
-        let key = if dark { "picture-uri-dark" } else { "picture-uri" };
-        let uri = setting("org.gnome.desktop.background", key).filter(|u| !u.is_empty());
-        let uri = uri.or_else(|| setting("org.gnome.desktop.background", "picture-uri"))?;
-        let path = PathBuf::from(percent_decode(uri.strip_prefix("file://").unwrap_or(&uri)));
+    pub fn load(env: &Env, dark: bool) -> Option<Self> {
+        Self::read(&wallpaper_file(env, dark)?)
+    }
+
+    fn read(path: &Path) -> Option<Self> {
         let picture = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
         let height = (WORK * picture.height() / picture.width().max(1)).clamp(1, WORK * 2);
         Some(Self::from_image(&picture.thumbnail_exact(WORK, height).to_rgb8()))
     }
 
     fn from_image(small: &image::RgbImage) -> Self {
-        let pixels = small.pixels().map(|p| p.0.map(f32::from)).collect();
-        Self { pixels, width: small.width() as usize, height: small.height() as usize }
+        Self { pixels: small.pixels().map(|p| p.0).collect(), width: small.width() as usize, height: small.height() as usize }
     }
 
     /// The part of the picture a window of this shape shows, with the picture filling it.
-    fn crop(&self, width: f32, height: f32) -> Self {
+    fn crop(&self, width: f32, height: f32) -> Field {
         let scale = (self.width as f32 / width).min(self.height as f32 / height);
         let (w, h) = (((width * scale) as usize).clamp(1, self.width), ((height * scale) as usize).clamp(1, self.height));
         let (x0, y0) = ((self.width - w) / 2, (self.height - h) / 2);
         let rows = (0..h).flat_map(|y| &self.pixels[(y0 + y) * self.width + x0..][..w]);
-        Self { pixels: rows.copied().collect(), width: w, height: h }
+        Field { pixels: rows.map(|p| p.map(f32::from)).collect(), width: w, height: h }
     }
+}
 
+/// A picture that is being worked on.
+struct Field {
+    pixels: Vec<Rgb>,
+    width: usize,
+    height: usize,
+}
+
+impl Field {
     /// Three box blurs, which together come close to a Gaussian.
     fn blurred(&self, radius: usize) -> Self {
         let mut out = Self { pixels: self.pixels.clone(), width: self.width, height: self.height };
@@ -179,7 +248,7 @@ fn percent_decode(text: &str) -> String {
 
 /// An icon file drawn once at the largest size it is shown at, so a list of 1024-pixel pictures does not fill the graphics
 /// memory. Files that cannot be read, or that show nothing, give `None`.
-pub fn small_icon(path: &std::path::Path, size: u32, svg: &SvgRenderer) -> Option<Arc<RenderImage>> {
+pub fn small_icon(path: &Path, size: u32, svg: &SvgRenderer) -> Option<Arc<RenderImage>> {
     if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz")) {
         let side = DevicePixels(size as i32);
         let drawn = svg.render_parsed(&svg.parse_svg(&std::fs::read(path).ok()?).ok()?, SvgSize::Size(gpui::size(side, side))).ok()?;

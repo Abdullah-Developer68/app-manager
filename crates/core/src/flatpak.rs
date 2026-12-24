@@ -1,17 +1,39 @@
 //! Flatpak applications, as the `flatpak` command reports them.
 
-use crate::{App, Handle, Source, deb::mtime};
-use std::{path::PathBuf, process::Command};
+use crate::{
+    App, Handle, Source,
+    deb::mtime,
+    env::Env,
+    kept::{State, kept},
+};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
 
-pub fn list() -> Vec<App> {
-    let columns = "--columns=application,name,version,size,installation,branch,description";
-    let Ok(out) = Command::new("flatpak").env("LC_ALL", "C.UTF-8").args(["list", "--app", columns]).output() else { return Vec::new() };
+pub fn list(env: &Env) -> Vec<App> {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let user_root = std::env::var_os("FLATPAK_USER_DIR").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share/flatpak"));
-    String::from_utf8_lossy(&out.stdout).lines().filter_map(|line| parse(line, &user_root)).collect()
+    let mut partly = String::new();
+    let mut ask = || {
+        let columns = "--columns=application,name,version,size,installation,branch,description";
+        let out = Command::new("flatpak").env("LC_ALL", "C.UTF-8").args(["list", "--app", columns]).output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        if out.status.success() {
+            return Some(text);
+        }
+        partly = text;
+        None
+    };
+    // Flatpak touches `.changed` after everything it installs, updates or removes, for others to notice.
+    let watched = |root: &Path| [root.join(".changed"), root.join("app")];
+    let state = State::of(watched(Path::new("/var/lib/flatpak")).into_iter().chain(watched(&user_root)).chain(["/usr/bin/flatpak".into()]));
+    // (an administrator may have added installations elsewhere)
+    let text = if Path::new("/etc/flatpak/installations.d").exists() { ask() } else { kept(env, "flatpak-list", &state, ask) };
+    text.unwrap_or(partly).lines().filter_map(|line| parse(line, &user_root)).collect()
 }
 
-fn parse(line: &str, user_root: &std::path::Path) -> Option<App> {
+fn parse(line: &str, user_root: &Path) -> Option<App> {
     let mut cells = line.split('\t').map(str::trim);
     let id = cells.next().filter(|id| id.contains('.'))?.to_owned();
     let mut next = || cells.next().unwrap_or("").to_owned();

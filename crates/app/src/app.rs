@@ -2,8 +2,9 @@
 
 use crate::{
     dialog::Dialog,
-    early::{Early, Pane},
-    glass::{self, Wallpaper},
+    early::Early,
+    glass::{self, Pane, Wallpaper},
+    icons,
     list::{self, Column, Filter, Sort},
     notices::Notice,
     prefs::Prefs,
@@ -23,7 +24,7 @@ use app_manager_core::{
 };
 use gpui::{
     AnyElement, BoxShadow, Context, CursorStyle, Decorations, Entity, FocusHandle, Focusable as _, FontWeight, HitboxBehavior, MouseButton, Orientation,
-    Pixels, Point, RenderImage, ResizeEdge, Role, ScrollStrategy, SharedString, Size, SvgRenderer, Task, UniformListScrollHandle, Window, WindowAppearance,
+    Pixels, Point, RenderImage, ResizeEdge, Role, ScrollStrategy, SharedString, Size, Task, UniformListScrollHandle, Window, WindowAppearance,
     WindowBackgroundAppearance, WindowButton, WindowButtonLayout, actions, canvas, div, img, prelude::*, px, uniform_list,
 };
 use std::{
@@ -80,7 +81,7 @@ pub const WINDOW_SIZE: (u32, u32) = (1120, 740);
 const WAITING: &str = "Waiting";
 
 /// Icons are drawn at this size: the largest one shown, for a screen at twice the scale.
-const ICON_PIXELS: u32 = 112;
+pub const ICON_PIXELS: u32 = 112;
 
 pub struct Manager {
     pub env: Env,
@@ -137,7 +138,7 @@ pub struct Manager {
 
 impl Manager {
     pub fn new(env: Env, prefs: Prefs, ask_first: Option<String>, mut early: Early, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let desktop = early.desktop.take().and_then(|d| d.recv_blocking().ok()).unwrap_or_else(Desktop::read);
+        let desktop = early.desktop.take().and_then(|d| d.recv_blocking().ok()).unwrap_or_else(|| Desktop::read(&env));
         let told_dark = is_dark(window.appearance());
         let palette = Palette::new(prefs.appearance, prefs.glass, &desktop, told_dark || desktop.dark);
         let search = cx.new(|cx| TextInput::new("Search apps", palette, cx));
@@ -311,7 +312,7 @@ impl Manager {
                 Some(early) => early.recv().await.ok(),
                 None => None,
             }
-            .unwrap_or_else(|| draw_icons(&wanted, &svg))
+            .unwrap_or_else(|| icons::draw(&wanted, &svg))
         });
         cx.spawn(async move |this, cx| {
             let drawn = drawn.await;
@@ -618,7 +619,7 @@ impl Manager {
             (self.wallpaper, self.pane) = (Some(pane.wallpaper.clone()), Some(pane.image.clone()));
             return;
         }
-        let loaded = self.wallpaper.clone().filter(|_| !other_wallpaper);
+        let (loaded, env) = (self.wallpaper.clone().filter(|_| !other_wallpaper), self.env.clone());
         let settle = if self.pane.is_some() { 90 } else { 0 };
         self.pane_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(settle)).await;
@@ -632,7 +633,7 @@ impl Manager {
                         return Some((pane.wallpaper.clone(), pane.image.clone()));
                     }
                     let loaded = loaded.or(early.filter(|pane| pane.dark == dark).map(|pane| pane.wallpaper));
-                    let wallpaper = loaded.or_else(|| Wallpaper::load(dark).map(Arc::new))?;
+                    let wallpaper = loaded.or_else(|| Wallpaper::load(&env, dark).map(Arc::new))?;
                     let pane = glass::render(&wallpaper, wanted.0, wanted.1, WINDOW_RADIUS.into(), dark);
                     Some((wallpaper, pane))
                 })
@@ -657,17 +658,6 @@ impl Manager {
             _ => px(0.),
         }
     }
-}
-
-/// The icons of `wanted`, by application. Shared between threads, because some take a while to draw.
-pub fn draw_icons(wanted: &[(String, PathBuf)], svg: &SvgRenderer) -> HashMap<String, Picture> {
-    let threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(6));
-    let part =
-        |start: usize| wanted.iter().skip(start).step_by(threads).filter_map(|(key, path)| Some((key.clone(), glass::small_icon(path, ICON_PIXELS, svg)?)));
-    std::thread::scope(|scope| {
-        let parts: Vec<_> = (0..threads).map(|start| scope.spawn(move || part(start).collect::<Vec<_>>())).collect();
-        parts.into_iter().flat_map(|p| p.join().unwrap_or_default()).collect()
-    })
 }
 
 fn is_dark(appearance: WindowAppearance) -> bool {

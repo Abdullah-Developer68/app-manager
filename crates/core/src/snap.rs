@@ -1,13 +1,18 @@
 //! Snaps, asked from snapd over its socket: the `snap` command prints neither sizes nor types.
 
-use crate::{App, Handle, Source, update::Offer};
+use crate::{
+    App, Handle, Source,
+    env::Env,
+    kept::{State, kept},
+    update::Offer,
+};
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 use std::{
     collections::HashMap,
     io::{Read, Write},
     os::unix::net::UnixStream,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -49,8 +54,13 @@ struct SnapApp {
 
 const INSTALLED: &str = "/v2/snaps";
 
-pub fn list() -> Vec<App> {
-    query(INSTALLED).map(|snaps| snaps.into_iter().filter_map(convert).collect()).unwrap_or_default()
+pub fn list(env: &Env) -> Vec<App> {
+    // Everything snapd does goes into this file, which only it may read. Asking it takes longer than all else about the list.
+    let state = Path::new("/var/lib/snapd/state.json");
+    let ask = || String::from_utf8(answer(INSTALLED).ok()?).ok();
+    let text = if state.exists() && Path::new(SOCKET).exists() { kept(env, "snap-list", &State::of([state]), ask) } else { ask() };
+    let snaps = text.and_then(|text| serde_json::from_str::<Reply>(&text).ok()).map(|reply| reply.result);
+    snaps.unwrap_or_default().into_iter().filter_map(convert).collect()
 }
 
 pub fn installed(name: &str) -> Result<bool> {
@@ -76,9 +86,14 @@ pub fn newer() -> Result<Vec<Offer>> {
 }
 
 fn query(what: &str) -> Result<Vec<Snap>> {
-    if !std::path::Path::new(SOCKET).exists() {
+    if !Path::new(SOCKET).exists() {
         return Ok(Vec::new());
     }
+    Ok(serde_json::from_slice::<Reply>(&answer(what)?)?.result)
+}
+
+/// The JSON snapd answers with.
+fn answer(what: &str) -> Result<Vec<u8>> {
     let mut stream = UnixStream::connect(SOCKET).context("connecting to snapd")?;
     // (the store may have to be asked first)
     stream.set_read_timeout(Some(Duration::from_secs(if what == INSTALLED { 10 } else { 40 })))?;
@@ -86,10 +101,10 @@ fn query(what: &str) -> Result<Vec<Snap>> {
     write!(stream, "GET {what} HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
     let mut reply = Vec::new();
     stream.read_to_end(&mut reply)?;
-    parse(&reply)
+    body(reply)
 }
 
-fn parse(reply: &[u8]) -> Result<Vec<Snap>> {
+fn body(mut reply: Vec<u8>) -> Result<Vec<u8>> {
     let split = reply.windows(4).position(|w| w == b"\r\n\r\n").context("snapd sent no answer")?;
     if !reply.split(|b| *b == b' ').nth(1).is_some_and(|code| code == b"200") {
         // `{"type":"error","result":{"message":"…"}}`
@@ -97,7 +112,8 @@ fn parse(reply: &[u8]) -> Result<Vec<Snap>> {
         let reason = answer.as_ref().and_then(|a| a["result"]["message"].as_str());
         bail!("{}", reason.unwrap_or("snapd refused to list its snaps"));
     }
-    Ok(serde_json::from_slice::<Reply>(&reply[split + 4..])?.result)
+    reply.drain(..split + 4);
+    Ok(reply)
 }
 
 fn convert(s: Snap) -> Option<App> {
@@ -172,10 +188,11 @@ X: y
  {"name":"ghostty","type":"app","title":"Ghostty","installed-size":7,"apps":[{"name":"ghostty","desktop-file":"/d/ghostty_ghostty.desktop"}]},
  {"name":"mongo","type":"app","installed-size":7,"apps":[{"name":"mongosh"}]}]}"#;
         let reply = String::from_utf8_lossy(body).replacen("OK\n", "OK\r\n", 1).replacen("y\n\n", "y\r\n\r\n", 1);
-        let apps: Vec<App> = parse(reply.as_bytes()).unwrap().into_iter().filter_map(convert).collect();
+        let snaps = serde_json::from_slice::<Reply>(&super::body(reply.into_bytes()).unwrap()).unwrap().result;
+        let apps: Vec<App> = snaps.into_iter().filter_map(convert).collect();
         assert_eq!(apps.iter().map(|a| (a.name.as_str(), a.command_line)).collect::<Vec<_>>(), [("Ghostty", false), ("mongo", true)]);
-        assert!(parse(b"HTTP/1.0 403 Forbidden\r\n\r\n{}").is_err());
-        let error = parse(b"HTTP/1.0 500 X\r\n\r\n{\"type\":\"error\",\"result\":{\"message\":\"no network\"}}").err().unwrap();
+        assert!(super::body(b"HTTP/1.0 403 Forbidden\r\n\r\n{}".to_vec()).is_err());
+        let error = super::body(b"HTTP/1.0 500 X\r\n\r\n{\"type\":\"error\",\"result\":{\"message\":\"no network\"}}".to_vec()).err().unwrap();
         assert_eq!(error.to_string(), "no network");
     }
 }

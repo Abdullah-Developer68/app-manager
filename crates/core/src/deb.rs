@@ -1,6 +1,10 @@
 //! Debian packages: read straight from dpkg's own files, so a full listing takes milliseconds.
 
-use crate::side_by_side;
+use crate::{
+    env::Env,
+    kept::{Names, Quick, State, kept},
+    side_by_side,
+};
 use anyhow::{Context as _, Result, bail};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -8,6 +12,7 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::Command,
+    sync::OnceLock,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -25,17 +30,24 @@ pub struct Package {
     /// It has settings files in `/etc`, which only a purge deletes.
     conffiles: bool,
     provides: Vec<String>,
-    /// Each entry is a list of alternatives, one of which has to stay installed.
-    depends: Vec<Vec<String>>,
+    /// What has to stay installed for this. Not in here are dependencies with alternatives.
+    needs: Vec<String>,
 }
 
 #[derive(Default)]
 pub struct Database {
-    pub packages: HashMap<String, Package>,
+    pub packages: Names<Package>,
+    links: OnceLock<Links>,
+}
+
+/// How packages hang together. The packages are places in `names`.
+#[derive(Default)]
+struct Links {
+    names: Vec<String>,
     /// Package or virtual name to the packages that satisfy it.
-    providers: HashMap<String, Vec<String>>,
-    /// Name to the packages whose dependencies mention it.
-    wanted_by: HashMap<String, Vec<String>>,
+    providers: Names<Vec<usize>>,
+    /// Name to the packages that cannot do without it.
+    wanted_by: Names<Vec<usize>>,
 }
 
 /// Packages the desktop is made of. Losing one leaves Zorin OS unable to start, connect, update or be configured.
@@ -88,9 +100,43 @@ fn system_reason(package: &str, p: Option<&Package>) -> bool {
     SYSTEM.contains(&package) || package.starts_with("linux-image-") || p.is_some_and(|p| p.essential || p.priority == "required" || p.priority == "important")
 }
 
-fn parse_relations(value: &str) -> Vec<Vec<String>> {
-    let name = |alt: &str| alt.trim().split([' ', '(', ':', '[']).next().unwrap_or("").to_owned();
-    value.split(',').map(|group| group.split('|').map(name).filter(|n| !n.is_empty()).collect::<Vec<_>>()).filter(|g| !g.is_empty()).collect()
+/// The packages a `Depends` or `Provides` line names, by entry; each entry is a list of alternatives.
+fn relations(value: &str) -> impl Iterator<Item = impl Iterator<Item = &str>> {
+    fn name(alternative: &str) -> &str {
+        alternative.trim().split([' ', '(', ':', '[']).next().unwrap_or("")
+    }
+    value.split(',').map(move |entry| entry.split('|').map(name).filter(|n| !n.is_empty()))
+}
+
+impl Package {
+    /// One paragraph of dpkg's list, if it is about an installed package.
+    fn parse(block: &str) -> Option<Self> {
+        let mut p = Self::default();
+        let mut installed = false;
+        for line in block.lines().filter(|l| !l.starts_with([' ', '\t'])) {
+            let Some((key, value)) = line.split_once(':') else { continue };
+            let value = value.trim();
+            match key {
+                "Package" => p.name = value.into(),
+                "Status" => installed = value.ends_with(" installed"),
+                "Version" => p.version = value.into(),
+                "Architecture" => p.architectures = vec![value.into()],
+                "Section" => p.section = value.rsplit('/').next().unwrap_or(value).into(),
+                "Priority" => p.priority = value.into(),
+                "Essential" | "Protected" => p.essential |= value == "yes",
+                "Installed-Size" => p.size = value.parse::<u64>().unwrap_or(0) * 1024,
+                "Description" => p.summary = value.into(),
+                "Conffiles" => p.conffiles = true,
+                "Provides" => p.provides = relations(value).flatten().map(str::to_owned).collect(),
+                "Depends" | "Pre-Depends" => p.needs.extend(relations(value).filter_map(|mut entry| {
+                    let only = entry.next()?;
+                    entry.next().is_none().then(|| only.to_owned())
+                })),
+                _ => {}
+            }
+        }
+        (installed && !p.name.is_empty()).then_some(p)
+    }
 }
 
 impl Database {
@@ -100,79 +146,64 @@ impl Database {
     }
 
     pub fn parse(text: &str) -> Self {
-        let mut db = Self::default();
-        for block in text.split("\n\n") {
-            let mut p = Package::default();
-            let mut installed = false;
-            for line in block.lines().filter(|l| !l.starts_with([' ', '\t'])) {
-                let Some((key, value)) = line.split_once(':') else { continue };
-                let value = value.trim();
-                match key {
-                    "Package" => p.name = value.into(),
-                    "Status" => installed = value.ends_with(" installed"),
-                    "Version" => p.version = value.into(),
-                    "Architecture" => p.architectures = vec![value.into()],
-                    "Section" => p.section = value.rsplit('/').next().unwrap_or(value).into(),
-                    "Priority" => p.priority = value.into(),
-                    "Essential" | "Protected" => p.essential |= value == "yes",
-                    "Installed-Size" => p.size = value.parse::<u64>().unwrap_or(0) * 1024,
-                    "Description" => p.summary = value.into(),
-                    "Conffiles" => p.conffiles = true,
-                    "Provides" => p.provides = parse_relations(value).into_iter().flatten().collect(),
-                    "Depends" | "Pre-Depends" => p.depends.extend(parse_relations(value)),
-                    _ => {}
-                }
-            }
+        // It is long enough for several threads to share, each with whole paragraphs.
+        let (mut parts, mut rest) = (Vec::new(), text);
+        let share = text.len() / 6 + 1;
+        while let Some(end) = rest.as_bytes().get(share..).and_then(|far| memchr::memmem::find(far, b"\n\n")) {
+            let (part, after) = rest.split_at(share + end);
+            parts.push(part);
+            rest = &after[2..];
+        }
+        parts.push(rest);
+        let read = side_by_side(&parts, |part| part.split("\n\n").filter_map(Package::parse).collect::<Vec<_>>());
+        let mut packages: Names<Package> = Names::with_capacity_and_hasher(read.iter().map(Vec::len).sum(), Default::default());
+        for mut p in read.into_iter().flatten() {
             // (the first of two architectures wins: applications are not installed twice)
-            if !installed || p.name.is_empty() {
-                continue;
-            }
-            if let Some(first) = db.packages.get_mut(&p.name) {
-                first.architectures.append(&mut p.architectures);
-            } else {
-                for name in p.provides.iter().chain([&p.name]) {
-                    db.providers.entry(name.clone()).or_default().push(p.name.clone());
-                }
-                for name in p.depends.iter().flatten() {
-                    db.wanted_by.entry(name.clone()).or_default().push(p.name.clone());
-                }
-                db.packages.insert(p.name.clone(), p);
+            match packages.get_mut(&p.name) {
+                Some(first) => first.architectures.append(&mut p.architectures),
+                None => _ = packages.insert(p.name.clone(), p),
             }
         }
-        db
+        Self { packages, links: OnceLock::new() }
+    }
+
+    /// Prepares for [`Self::removal_closure`], which otherwise does it the first time.
+    pub fn link(&self) {
+        self.links();
+    }
+
+    fn links(&self) -> &Links {
+        self.links.get_or_init(|| {
+            let mut links = Links::default();
+            for (at, p) in self.packages.values().enumerate() {
+                links.names.push(p.name.clone());
+                let note = |map: &mut Names<Vec<usize>>, name: &String| match map.get_mut(name) {
+                    Some(places) => places.push(at),
+                    None => _ = map.insert(name.clone(), vec![at]),
+                };
+                p.provides.iter().chain([&p.name]).for_each(|name| note(&mut links.providers, name));
+                p.needs.iter().for_each(|name| note(&mut links.wanted_by, name));
+            }
+            links
+        })
     }
 
     /// Which installed package owns each of `paths`: what [`owners`] says, from the lists dpkg-query itself reads, side by side.
     pub fn owners(&self, dpkg: &Path, paths: &[PathBuf]) -> HashMap<PathBuf, String> {
-        self.read_owners(dpkg, paths).unwrap_or_else(|| owners(paths))
+        self.owners_among(dpkg, &Mentions::find(lists(dpkg), paths)).unwrap_or_else(|| owners(paths))
     }
 
-    fn read_owners(&self, dpkg: &Path, paths: &[PathBuf]) -> Option<HashMap<PathBuf, String>> {
-        let wanted: HashSet<&[u8]> = paths.iter().filter(|p| plain(p)).map(|p| p.as_os_str().as_bytes()).collect();
-        let mut lists: Vec<(String, PathBuf)> = Vec::new();
-        for entry in std::fs::read_dir(dpkg.join("info")).ok()?.flatten() {
-            let file = entry.file_name();
-            // `foo.list`, or `foo:amd64.list` for a package that can be installed for several architectures.
-            let name = file.to_str().and_then(|f| f.strip_suffix(".list")?.split(':').next());
-            lists.extend(name.filter(|n| self.packages.contains_key(*n)).map(|n| (n.to_owned(), entry.path())));
-        }
-        if lists.is_empty() {
-            return None;
-        }
-        lists.sort();
-        let found = side_by_side(&lists, |(_, list)| {
-            let text = std::fs::read(list).ok()?;
-            Some(text.split(|b| *b == b'\n').filter_map(|line| wanted.get(line).copied()).collect::<Vec<_>>())
-        });
+    /// The same, when the lists have been looked through already. `None` if that did not work.
+    pub fn owners_among(&self, dpkg: &Path, mentions: &Option<Mentions>) -> Option<HashMap<PathBuf, String>> {
         // Two packages may list one file when the second has put its own in the place of the first one's. It is the second one's then.
         let diversions = std::fs::read_to_string(dpkg.join("diversions")).unwrap_or_default();
         let diversions: Vec<&str> = diversions.lines().collect();
         let diverted: HashMap<&[u8], &str> = diversions.as_chunks().0.iter().map(|[from, _, package]| (from.as_bytes(), *package)).collect();
-        let mut owners = HashMap::new();
-        for ((name, _), paths) in lists.iter().zip(found) {
-            for path in paths? {
-                let owner = owners.entry(PathBuf::from(OsStr::from_bytes(path))).or_insert_with(|| name.clone());
-                if diverted.get(path) == Some(&name.as_str()) {
+        let mut owners: HashMap<PathBuf, String> = HashMap::new();
+        for (name, _, paths) in mentions.as_ref()?.0.iter().filter(|(name, ..)| self.packages.contains_key(name)) {
+            for path in paths.as_ref()? {
+                let owner = owners.entry(path.to_path_buf()).or_insert_with(|| name.clone());
+                if diverted.get(path.as_os_str().as_bytes()) == Some(&name.as_str()) {
                     owner.clone_from(name);
                 }
             }
@@ -192,7 +223,7 @@ impl Database {
         // A package for every architecture (`all`) is listed there under the computer's own one, which is that of dpkg.
         let own = self.packages.get("dpkg")?.architectures.first()?;
         let exact = |architecture: &str| if matches!(architecture, "" | "all" | "any") { own.clone() } else { architecture.to_owned() };
-        let mut automatic = HashSet::new();
+        let mut automatic: HashSet<_, Quick> = HashSet::default();
         for block in states.split("\n\n") {
             let field = |key: &str| block.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(':')).map_or("", str::trim);
             if field("Auto-Installed").parse::<i32>().is_ok_and(|reason| reason > 0) {
@@ -206,17 +237,19 @@ impl Database {
     /// What cannot stay when `package` goes, itself included: a quick look at dpkg's own list, for marking the packages the desktop
     /// needs. A dependency with alternatives is left out, because apt may install another one instead; [`simulate`] has the last word.
     pub fn removal_closure(&self, package: &str) -> BTreeSet<String> {
+        let links = self.links();
         let mut gone = BTreeSet::from([package.to_owned()]);
         let mut queue = vec![package.to_owned()];
         while let Some(next) = queue.pop() {
             let Some(p) = self.packages.get(&next) else { continue };
-            let candidates: HashSet<&String> = p.provides.iter().chain([&p.name]).filter_map(|n| self.wanted_by.get(n)).flatten().collect();
-            for name in candidates {
-                let Some(q) = self.packages.get(name).filter(|_| !gone.contains(name)) else { continue };
-                let kept = |alt: &String| self.providers.get(alt).is_some_and(|by| by.iter().any(|x| !gone.contains(x)));
-                // A dependency that was not satisfied to begin with says nothing about this removal.
-                let had = |alt: &String| self.providers.contains_key(alt);
-                if q.depends.iter().any(|group| group.len() == 1 && group.iter().any(had) && !group.iter().any(kept)) {
+            for at in p.provides.iter().chain([&p.name]).filter_map(|n| links.wanted_by.get(n)).flatten() {
+                let name = &links.names[*at];
+                if gone.contains(name) {
+                    continue;
+                }
+                // (a dependency that was not satisfied to begin with says nothing about this removal)
+                let lost = |need: &String| links.providers.get(need).is_some_and(|by| by.iter().all(|x| gone.contains(&links.names[*x])));
+                if self.packages[name].needs.iter().any(lost) {
                     gone.insert(name.clone());
                     queue.push(name.clone());
                 }
@@ -235,6 +268,51 @@ impl Database {
         } else {
             Some(format!("Removing it would also remove {}, which Zorin OS needs.", hits.join(", ")))
         }
+    }
+}
+
+/// dpkg's lists of files, by package.
+pub fn lists(dpkg: &Path) -> Vec<(String, PathBuf)> {
+    let entries = std::fs::read_dir(dpkg.join("info")).into_iter().flatten().flatten();
+    // `foo.list`, or `foo:amd64.list` for a package that can be installed for several architectures.
+    let list = |entry: std::fs::DirEntry| Some((entry.file_name().to_str()?.strip_suffix(".list")?.split(':').next()?.to_owned(), entry.path()));
+    entries.filter_map(list).collect()
+}
+
+/// What dpkg's lists of files say about some paths, whether or not the packages are still installed: name, list, and which of the paths are
+/// in it. `None` for a list that could not be read.
+pub struct Mentions<'a>(Vec<(String, PathBuf, Option<Vec<&'a Path>>)>);
+
+impl<'a> Mentions<'a> {
+    /// `None` if there are no `lists`.
+    pub fn find(lists: Vec<(String, PathBuf)>, paths: &'a [PathBuf]) -> Option<Self> {
+        let wanted: HashSet<&[u8], Quick> = paths.iter().filter(|p| plain(p)).map(|p| p.as_os_str().as_bytes()).collect();
+        // The lists are some hundred thousand lines, nearly all about something else. The length and the end of a path tell most of them.
+        let mark = |path: &[u8]| {
+            let end = path.last_chunk().map_or(0, |end| u32::from_le_bytes(*end));
+            ((end ^ path.len() as u32).wrapping_mul(0x9E37_79B1) >> 16) as usize
+        };
+        let mut marked = vec![false; 1 << 16];
+        wanted.iter().for_each(|path| marked[mark(path)] = true);
+        if lists.is_empty() {
+            return None;
+        }
+        let found = side_by_side(&lists, |(_, list)| {
+            let text = std::fs::read(list).ok()?;
+            let (mut start, mut found) = (0, Vec::new());
+            for end in memchr::memchr_iter(b'\n', &text).chain([text.len()]) {
+                let line = &text[start..end];
+                start = end + 1;
+                if marked[mark(line)] {
+                    found.extend(wanted.get(line).map(|path| Path::new(OsStr::from_bytes(path))));
+                }
+            }
+            Some(found)
+        });
+        let lists = lists.into_iter().zip(found).filter(|(_, found)| found.as_ref().is_none_or(|f| !f.is_empty()));
+        let mut lists: Vec<_> = lists.map(|((name, list), found)| (name, list, found)).collect();
+        lists.sort();
+        Some(Self(lists))
     }
 }
 
@@ -271,9 +349,16 @@ pub fn mtime(path: &Path) -> Option<u64> {
 }
 
 /// The installer's record of the packages Zorin OS came with.
-pub fn first_installation() -> Option<String> {
-    let out = Command::new("zcat").arg("/var/log/installer/initial-status.gz").output().ok().filter(|o| o.status.success())?;
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+pub const FIRST_INSTALLATION: &str = "/var/log/installer/initial-status.gz";
+
+/// The names of the packages Zorin OS came with, a line each.
+pub fn first_installation(env: &Env) -> Option<String> {
+    let read = || {
+        let out = Command::new("zcat").arg(FIRST_INSTALLATION).output().ok().filter(|o| o.status.success())?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        Some(text.lines().filter_map(|l| l.strip_prefix("Package: ")).flat_map(|name| [name, "\n"]).collect())
+    };
+    kept(env, "first-installation", &State::of([FIRST_INSTALLATION]), read)
 }
 
 /// Packages the user added themselves that put a program on the `PATH`: marked manual and not part of the first installation.
@@ -281,7 +366,7 @@ pub fn user_commands(db: &Database, dpkg: &Path, initial: Option<&str>) -> Vec<S
     let Some(manual) = db.manual(dpkg) else { return Vec::new() };
     // Without the installer's record there is no telling the user's packages from Zorin's own.
     let Some(initial) = initial else { return Vec::new() };
-    let initial: HashSet<&str> = initial.lines().filter_map(|l| l.strip_prefix("Package: ")).collect();
+    let initial: HashSet<&str, Quick> = initial.lines().collect();
     let has_program = |name: &str| {
         let folders = ["/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/", "/usr/local/bin/"];
         files(dpkg, name).iter().any(|path| folders.iter().any(|d| path.starts_with(d)))
@@ -420,16 +505,16 @@ mod tests {
             std::fs::write(dpkg.join("info").join(file), text).unwrap();
         }
         let paths = ["/opt/b", "/opt/bb", "/opt", "/etc/old", "/etc/no", "/opt/b[1]", "opt/b"].map(PathBuf::from);
-        let mut found: Vec<_> = db.read_owners(&dpkg, &paths).unwrap().into_iter().collect();
+        let mut found: Vec<_> = db.owners_among(&dpkg, &Mentions::find(lists(&dpkg), &paths)).unwrap().into_iter().collect();
         found.sort();
         assert_eq!(found, [("/opt/b".into(), "b".to_owned()), ("/opt/bb".into(), "lib".to_owned())]);
-        assert!(db.read_owners(&at, &paths).is_none());
+        assert!(db.owners_among(&at, &Mentions::find(lists(&at), &paths)).is_none());
         // The same file in two packages is that of the one that diverted it, whichever comes first.
         for (by, file) in [("lib", "b.list"), ("b", "lib.list")] {
             std::fs::write(dpkg.join("info").join(file), "/opt/b\n/opt/bb\n").unwrap();
             std::fs::write(dpkg.join("info/lib:i386.list"), "/opt/b\n/opt/bb\n").unwrap();
             std::fs::write(dpkg.join("diversions"), format!("/opt/b\n/opt/b.real\n{by}\n/opt/bb\n/opt/bb.real\n:\n")).unwrap();
-            let found = db.read_owners(&dpkg, &paths).unwrap();
+            let found = db.owners_among(&dpkg, &Mentions::find(lists(&dpkg), &paths)).unwrap();
             assert_eq!((found[&paths[0]].as_str(), found[&paths[1]].as_str()), (by, "b"));
         }
 
@@ -451,7 +536,7 @@ mod tests {
         for folder in ["/usr/bin", "/usr/sbin", "/usr/share/applications", "/bin", "/opt", "/usr/local/bin"] {
             paths.extend(std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| plain(p)));
         }
-        let found = db.read_owners(dpkg, &paths).unwrap();
+        let found = db.owners_among(dpkg, &Mentions::find(lists(dpkg), &paths)).unwrap();
         for chunk in paths.chunks(500) {
             let out = Command::new("dpkg-query").env("LC_ALL", "C").args(["-S", "--"]).args(chunk).output().unwrap();
             let text = String::from_utf8_lossy(&out.stdout).into_owned();

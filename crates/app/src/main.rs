@@ -6,6 +6,8 @@ mod dialog;
 mod early;
 mod fonts;
 mod glass;
+mod graphics;
+mod icons;
 mod list;
 mod notices;
 mod prefs;
@@ -37,6 +39,7 @@ fn main() {
         }
         name => name.map(str::to_owned),
     };
+    graphics::prepare();
     let env = Env::system();
     former::take_over(&env);
     let prefs = prefs::Prefs::load(&env);
@@ -71,6 +74,7 @@ fn main() {
         let opened = cx.open_window(options, |window, cx| cx.new(|cx| app::Manager::new(env, prefs, ask, early, window, cx)));
         cx.spawn(async move |_| {
             if let Err(error) = opened.await {
+                graphics::start_over_with_every_driver();
                 eprintln!("The window could not be opened: {error:#}");
                 std::process::exit(1);
             }
