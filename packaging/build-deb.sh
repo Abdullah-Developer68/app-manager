@@ -19,6 +19,8 @@ install -Dm644 packaging/app-manager.desktop "$root/usr/share/applications/app-m
 install -Dm644 packaging/app-manager.policy "$root/usr/share/polkit-1/actions/app-manager.policy"
 install -Dm644 assets/icon.svg "$root/usr/share/icons/hicolor/scalable/apps/app-manager.svg"
 install -Dm644 crates/app/assets/icons/LICENSE "$root/usr/share/doc/app-manager/LICENSE.lucide"
+install -Dm644 vendor/gpui_renderer_wgpu/LICENSE-APACHE "$root/usr/share/doc/app-manager/LICENSE.gpui"
+install -Dm644 vendor/cosmic-text/LICENSE-MIT "$root/usr/share/doc/app-manager/LICENSE.cosmic-text"
 # The Mozilla licence asks that whoever gets the program can find the source.
 doc=$root/usr/share/doc/app-manager/LICENSE.xwayland-satellite
 {
