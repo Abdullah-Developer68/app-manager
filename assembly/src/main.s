@@ -29,6 +29,8 @@ fn main
     if_is rbx, r14, "--list", 1f
     if_is rbx, r14, "--dump", 2f
     if_is rbx, r14, "--plan", 3f
+    if_is rbx, r14, "--test", 4f
+    if_is rbx, r14, "--updates", 5f
 9:  xor eax, eax
     done
 1:  call list_apps
@@ -42,6 +44,13 @@ fn main
     mov rdi, [r13+16]
     call len0
     inv dump_plans, , rax
+    xor eax, eax
+    done
+4:  lea rsi, [r13+16]
+    lea rdi, [r12-2]
+    call run_test
+    done
+5:  call list_updates
     xor eax, eax
     done
 
@@ -265,3 +274,37 @@ fn dump_plans, 2
     dec r12
     jmp 1b
 9:  done
+
+# Asks every source what is new and prints it. Installs nothing.
+fn list_updates
+    call sb_begin
+    inv checks_init, "offset checks"
+    xor r12d, r12d
+    mov ebx, offset checks
+1:  inv check_source, r12, rbx
+    mov r13, [rbx+CHK_OFFERS+VEC_AT]
+    mov r14, [rbx+CHK_OFFERS+VEC_LEN]
+2:  test r14, r14
+    jz 3f
+    field "offer", r13+OFF_KEY
+    field "name", r13+OFF_NAME
+    field "old", r13+OFF_OLD
+    field "new", r13+OFF_NEW
+    number "download", r13+OFF_DOWNLOAD
+    add r13, OFF_BYTES
+    dec r14
+    jmp 2b
+3:  lit rdi, rsi, "held"
+    lea rdx, [rbx+CHK_HELD]
+    call dump_list
+    lit rdi, rsi, "orphan"
+    lea rdx, [rbx+CHK_ORPHANS]
+    call dump_list
+    field "problem", rbx+CHK_PROBLEM
+    add rbx, CHK_BYTES
+    inc r12
+    cmp r12, 3
+    jb 1b
+    inv sb_flush, 1
+    call sb_end
+    done
