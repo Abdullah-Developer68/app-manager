@@ -32,7 +32,33 @@ fn main
     if_is rbx, r14, "--test", 4f
     if_is rbx, r14, "--updates", 5f
     if_is rbx, r14, "--draw", 6f
-9:  xor eax, eax
+    if_is rbx, r14, "--keys", 8f
+    if_is rbx, r14, "--version", 71f
+    if_is rbx, r14, "-V", 71f
+    if_is rbx, r14, "--help", 72f
+    if_is rbx, r14, "-h", 72f
+    cmp byte ptr [rbx], '-'
+    je 73f
+    # a name: the dialog for deleting that one opens at once
+    ststr ask_first, rbx, r14
+9:  call run_window
+    done
+71: lit rsi, rdx, "app-manager-asm 0.3.0\n"
+    inv write_all, 1
+    xor eax, eax
+    done
+72: inv write_all, 1, "offset usage", usage_end-usage
+    xor eax, eax
+    done
+73: call sb_begin
+    say_ "Unknown option "
+    inv sb_str, rbx, r14
+    say_ "\n\n"
+    inv sb_str, "offset usage", usage_end-usage
+    call sb_peek
+    mov rsi, rax
+    inv write_all, 2
+    mov eax, 2
     done
 1:  call list_apps
     xor eax, eax
@@ -58,6 +84,19 @@ fn main
     lea rdi, [r12-2]
     call draw_to_file
     done
+8:  lea rsi, [r13+16]
+    lea rdi, [r12-2]
+    call list_keys
+    done
+
+.section .rodata
+usage:
+    .ascii "App Manager: see, update and delete the applications on this computer. Written in assembly.\n\n"
+    .ascii "Usage: app-manager-asm [NAME]\n\n"
+    .ascii "  NAME        open with the delete dialog for this application (its name, package or Flatpak id)\n"
+    .ascii "  --version   print the version\n"
+    .ascii "  --help      print this\n"
+usage_end:
 
 # rdi: a string with a zero at its end → rax: its length
 leaf len0

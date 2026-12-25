@@ -8,7 +8,7 @@
 
 .section .bss
 .balign 16
-.globl bx_x, bx_y, bx_w, bx_h, view, dry, zones, zone_count, hot, down, focus, focus_seen, screen_scale, spins, spin_box, mouse_x, mouse_y
+.globl dev_k, bx_x, bx_y, bx_w, bx_h, view, dry, zones, zone_count, hot, down, focus, focus_seen, screen_scale, spins, spin_box, mouse_x, mouse_y
 bx_x: .skip 4                       # the box that is worked on, in units
 bx_y: .skip 4
 bx_w: .skip 4

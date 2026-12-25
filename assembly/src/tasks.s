@@ -205,3 +205,13 @@ fn regions_free
     call region_free
     jmp 1b
 9:  done
+# The window closes: nobody waits for what is still being looked for
+fn kill_tasks
+    mov ebx, offset tasks
+1:  cmp qword ptr [rbx+T_JOB], 0
+    je 2f
+    inv kill, [rbx+T_PID], 9
+2:  add rbx, T_BYTES
+    cmp rbx, offset tasks+TASKS*T_BYTES
+    jb 1b
+    done

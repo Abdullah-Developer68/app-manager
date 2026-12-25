@@ -193,6 +193,22 @@ fn draw_to_file, 4
     xor eax, eax
     done
 
+# As if the pointer were there. edi, esi: pixels
+fn pointer_at
+    mov ebx, esi
+    mov eax, edi
+    imul eax, eax, 7680
+    xor edx, edx
+    div dword ptr [screen_scale]
+    lea edi, [rax*4]
+    imul eax, ebx, 7680
+    xor edx, edx
+    div dword ptr [screen_scale]
+    lea esi, [rax*4]
+    call point_is
+    mov qword ptr [pointer_in], 1
+    call hover
+    done
 # Finds the applications in this process
 fn scan_here
     call scan_begin
@@ -231,4 +247,60 @@ fn draw_frame
     call frame_begin
     call draw_window
     call frame_end
+    done
+
+# --keys FILE LAYOUTS: what each key means in the keymap in this file, for comparing with what xkbcommon says: layout, modifiers, key,
+# meaning (base 16)
+.section .rodata
+key_mods: .byte 0, 1, 2, 3, 4, 16, 17, 128, 129, 130, 8, 255
+fn list_keys, 2
+    mov [s_count], rdi
+    mov [s_words], rsi
+    call next_shot
+    inv read_file, rax, rdx
+    mov [map_text], rax
+    mov [map_len], rdx
+    call map_parts
+    call next_num
+    mov [rbp+v0], rax
+    call sb_begin
+    xor r12d, r12d
+1:  mov r13d, offset key_mods
+2:  movzx eax, byte ptr [r13]
+    cmp eax, 255
+    je 5f
+    mov [mods], eax
+    mov r14d, 1
+3:  lea edi, [r14+8]
+    call key_find
+    mov ebx, 0
+    jno 4f
+    mov edi, r12d
+    call key_means
+    mov ebx, eax
+4:  inv sb_num, r12
+    mov dil, 32
+    call sb_char
+    movzx edi, byte ptr [r13]
+    call sb_num
+    mov dil, 32
+    call sb_char
+    inv sb_num, r14
+    mov dil, 32
+    call sb_char
+    mov edi, ebx
+    call sb_num
+    mov dil, 10
+    call sb_char
+    inc r14d
+    cmp r14d, 120
+    jb 3b
+    inc r13
+    jmp 2b
+5:  inc r12d
+    cmp r12, [rbp+v0]
+    jb 1b
+    inv sb_flush, 1
+    call sb_end
+    xor eax, eax
     done

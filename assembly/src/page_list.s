@@ -683,7 +683,16 @@ leaf char_upper
 2:  lea ecx, [rax-0x100]
     cmp ecx, 0x7f
     ja 3f
+    lea ecx, [rax-0x139]            # the capital is the even one of two, except among these
+    cmp ecx, 0xf
+    jbe 21f
+    lea ecx, [rax-0x179]
+    cmp ecx, 5
+    jbe 21f
     and eax, -2
+    ret
+21: dec eax
+    or eax, 1
     ret
 3:  lea ecx, [rax-0x3b1]
     cmp ecx, 24
