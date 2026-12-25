@@ -102,7 +102,10 @@ impl Event for SurfaceEvents {
                         factor
                     );
 
-                    entity.get::<&mut SurfaceScaleFactor>().unwrap().0 = factor;
+                    let old = std::mem::replace(
+                        &mut entity.get::<&mut SurfaceScaleFactor>().unwrap().0,
+                        factor,
+                    );
 
                     if let Some(OnOutput(output)) = entity.get::<&OnOutput>().as_deref().copied() {
                         if update_output_scale(
@@ -117,6 +120,17 @@ impl Event for SurfaceEvents {
                             &state.world,
                             state.world.query_one(target).unwrap(),
                         );
+                        // The app may have nothing new to draw for a long time, and is shown stretched until then.
+                        let shown = entity.has::<AttachedSize>()
+                            && entity.get::<&SurfaceRole>().is_some_and(|role| {
+                                matches!(&*role, SurfaceRole::Toplevel(Some(t)) if t.xdg.configured)
+                            });
+                        if old != factor && shown {
+                            entity
+                                .get::<&client::wl_surface::WlSurface>()
+                                .unwrap()
+                                .commit();
+                        }
                     }
                 }
                 _ => unreachable!(),
@@ -455,11 +469,16 @@ impl SurfaceEvents {
                 );
 
                 let mut role = data.get::<&mut SurfaceRole>().unwrap();
+                // (the app knows nothing of the title bar above its window)
+                let above = match &*role {
+                    SurfaceRole::Popup(Some(popup)) => popup.above,
+                    _ => 0,
+                };
                 let xdg = role.xdg_mut().unwrap();
                 let first_configure = !xdg.configured;
                 xdg.pending = Some(PendingSurfaceState {
                     x,
-                    y,
+                    y: y - above,
                     width,
                     height,
                 });

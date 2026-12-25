@@ -20,7 +20,7 @@ Written in Rust with [GPUI](https://www.gpui.rs), for Zorin OS and other Ubuntu-
 [Build the package](#build-it), then:
 
 ```sh
-sudo apt install ./dist/app-manager_0.3.0_amd64.deb
+sudo apt install ./dist/app-manager_0.3.1_amd64.deb
 ```
 
 It was called App Terminator until version 0.2.0. The new package replaces the old one, and your settings and display scales come along.

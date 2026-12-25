@@ -47,8 +47,7 @@ fn parse(line: &str, user_root: &Path) -> Option<App> {
         version,
         source: Source::Flatpak,
         size: parse_size(&size),
-        changed: mtime(&root.join("app").join(&id).join("current/active/metadata").canonicalize().unwrap_or_default().join(".."))
-            .or_else(|| mtime(&root.join("app").join(&id))),
+        changed: installed_at(&root.join("app").join(&id)),
         icon: None,
         launchers: Vec::new(),
         programs: Vec::new(),
@@ -62,6 +61,12 @@ fn parse(line: &str, user_root: &Path) -> Option<App> {
         update: None,
         handle: Handle::Flatpak { id, branch, system },
     })
+}
+
+/// When the build in use was put into the application's folder.
+fn installed_at(app: &Path) -> Option<u64> {
+    let metadata = app.join("current/active/metadata").canonicalize().ok();
+    metadata.and_then(|m| mtime(m.parent()?)).or_else(|| mtime(app))
 }
 
 /// `444.3 MB` (with a no-break space) in bytes.
@@ -109,5 +114,24 @@ mod tests {
         assert!(parse("", "/u".as_ref()).is_none());
         assert_eq!(parse_size("512 bytes"), Some(512));
         assert_eq!(parse_size(""), None);
+    }
+
+    #[test]
+    fn the_date_is_that_of_the_build_in_use() {
+        let app = std::env::temp_dir().join(format!("app-manager-flatpak-{}", std::process::id()));
+        let build = app.join("x86_64/stable/0123abcd");
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::write(build.join("metadata"), "").unwrap();
+        std::os::unix::fs::symlink("x86_64/stable", app.join("current")).unwrap();
+        std::os::unix::fs::symlink("0123abcd", app.join("x86_64/stable/active")).unwrap();
+        let at = |seconds| std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+        std::fs::File::open(&build).unwrap().set_modified(at(1000)).unwrap();
+        std::fs::File::open(&app).unwrap().set_modified(at(2000)).unwrap();
+        let with_build = installed_at(&app);
+        std::fs::remove_file(app.join("current")).unwrap();
+        std::fs::File::open(&app).unwrap().set_modified(at(2000)).unwrap();
+        let without = installed_at(&app);
+        std::fs::remove_dir_all(&app).unwrap();
+        assert_eq!((with_build, without), (Some(1000), Some(2000)));
     }
 }

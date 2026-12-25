@@ -351,6 +351,23 @@ impl<T: SelectionType> SelectionData<T> {
     }
 }
 
+/// Older apps only have text as `UTF8_STRING`, which the apps of the desktop do not ask for: they know it by another name.
+fn add_wayland_text(mimes: &mut Vec<SelectionTargetId>) {
+    const WAYLAND: &str = "text/plain;charset=utf-8";
+    if mimes.iter().any(|m| m.name.eq_ignore_ascii_case(WAYLAND)) {
+        return;
+    }
+    if let Some(text) = mimes.iter().find(|m| m.name == "UTF8_STRING") {
+        let text = SelectionTargetId {
+            name: WAYLAND.to_string(),
+            target: text.target,
+            property: text.property,
+            source: None,
+        };
+        mimes.push(text);
+    }
+}
+
 impl<T: SelectionType> SelectionDataImpl for SelectionData<T> {
     fn atom(&self) -> x::Atom {
         self.atom
@@ -481,7 +498,7 @@ impl<T: SelectionType> SelectionDataImpl for SelectionData<T> {
         }
 
         let selection = get_atom_name(connection, self.atom);
-        let mimes = targets
+        let mut mimes: Vec<_> = targets
             .iter()
             .copied()
             .filter(|atom| ![atoms.targets, atoms.multiple, atoms.save_targets].contains(atom))
@@ -502,6 +519,7 @@ impl<T: SelectionType> SelectionDataImpl for SelectionData<T> {
                 }
             })
             .collect();
+        add_wayland_text(&mut mimes);
 
         let selection = Rc::new(Selection {
             mimes,
