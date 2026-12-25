@@ -485,8 +485,8 @@ fn scale_set, 10
 
 # Brings our copies of launchers in line with their originals: applications get updated and removed without App Manager, too.
 # → yes if anything changed
-fn scale_refresh, 6
-    mov qword ptr [rbp+v0], 0
+fn scale_refresh
+    xor r14d, r14d
     xor edi, edi
     call launchers_locale
     mov edi, 16
@@ -499,7 +499,20 @@ fn scale_refresh, 6
     mov r15, [r15+VEC_LEN]
 1:  test r15, r15
     jz 9f
-    inv read_file, [rbx], [rbx+8]
+    inv refresh_one, [rbx], [rbx+8]
+    or r14, rax
+    add rbx, 16
+    dec r15
+    jmp 1b
+9:  mov rax, r14
+    test rax, rax
+    done
+# rdi, rsi: one launcher → yes if it changed
+fn refresh_one, 6
+    ststr rbp+v4, rdi, rsi
+    inv path_under, , , [data], [data+8]
+    jno 7f
+    inv read_file, [rbp+v4], [rbp+v4+8]
     test rax, rax
     jz 7f
     mov r12, rax
@@ -519,27 +532,21 @@ fn scale_refresh, 6
     inv path_parent, [rbp+v1], [rbp+v2]
     inv exists, rax, rdx
     jno 7f
-    inv unlink_path, [rbx], [rbx+8]
-    mov qword ptr [rbp+v0], 1
-    jmp 7f
+    inv unlink_path, [rbp+v4], [rbp+v4+8]
+    yes
 3:  mov r14, rax
-    mov [rbp+v3], rdx
-    inv parse_launcher, [rbx], [rbx+8], r12, r13
+    mov rbx, rdx
+    inv parse_launcher, [rbp+v4], [rbp+v4+8], r12, r13
     jz 7f
     mov rcx, [rax+LAU_PERCENT]
     mov [want_percent], rcx
     mov rcx, [rax+LAU_REACH]
     mov [want_reach], rcx
-    inv rewrite, r14, [rbp+v3], [rbp+v1], [rbp+v2]
+    inv rewrite, r14, rbx, [rbp+v1], [rbp+v2]
     mov r14, rax
-    mov [rbp+v3], rdx
-    inv str_eq, r14, [rbp+v3], r12, r13
+    mov rbx, rdx
+    inv str_eq, r14, rbx, r12, r13
     jyes 7f
-    inv write_launcher, [rbx], [rbx+8], r14, [rbp+v3], 0
-    mov qword ptr [rbp+v0], 1
-7:  add rbx, 16
-    dec r15
-    jmp 1b
-9:  mov rax, [rbp+v0]
-    test rax, rax
-    done
+    inv write_launcher, [rbp+v4], [rbp+v4+8], r14, rbx, 0
+    yes
+7:  no

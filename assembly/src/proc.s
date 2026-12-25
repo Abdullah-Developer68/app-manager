@@ -194,10 +194,7 @@ fn exec, 3
 2:  inv find_byte, r13, r14, '/'
     cmp rax, -1
     je 3f
-    mov rdi, r13
-    mov rsi, r12
-    mov rdx, [rbp+v0]
-    sys 59
+    inv exec_file, r13, r12, [rbp+v0]
     done
 3:  mov edi, offset path_word
     call getenv
@@ -219,16 +216,36 @@ fn exec, 3
     call heap_mark
     mov [rbp+v2], rax
     inv join, rbx, [rbp+v1], r13, r14
-    mov rdi, rax
-    mov rsi, r12
-    mov rdx, [rbp+v0]
-    sys 59
+    inv exec_file, rax, r12, [rbp+v0]
     inv heap_release, [rbp+v2]
     add rbx, [rbp+v1]
     inc rbx
     jmp 5b
 9:  done
+# rdi: file, rsi: words, rdx: variables
+fn exec_file
+    mov r12, rdi
+    mov r13, rsi
+    mov r14, rdx
+    sys 59
+    cmp eax, -8
+    jne 9f
+    # a script that does not say what reads it
+    inv vec_new, 8
+    mov rbx, rax
+    inv vec_push_q, rbx, "offset sh_path"
+    inv vec_push_q, rbx, r12
+1:  add r13, 8
+    inv vec_push_q, rbx, [r13]
+    cmp qword ptr [r13], 0
+    jne 1b
+    mov edi, offset sh_path
+    mov rsi, [rbx+VEC_AT]
+    mov rdx, r14
+    sys 59
+9:  done
 .section .rodata
+sh_path: .asciz "/bin/sh"
 path_word: .asciz "PATH"
 lc_all: .asciz "LC_ALL=C.UTF-8"
 lc_c: .asciz "LC_ALL=C"

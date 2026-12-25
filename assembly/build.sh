@@ -17,3 +17,4 @@ wait
 link() { ld -static --gc-sections -z noexecstack -e "$1" -o "$out/$2" $objects; }
 link _start app-manager-asm
 link helper_start app-manager-asm-helper
+link runner_start app-manager-asm-scale

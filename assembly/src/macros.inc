@@ -379,3 +379,10 @@
     call set_failed
     no
 .endm
+
+# ---- a value as `gdbus` prints it, see gvariant.s ----
+.set GV_KIND, 0         # ( [ { ' 1 t f: tuple, array, dictionary, text, number, true, false
+.set GV_NUM, 8          # number, in double precision
+.set GV_TEXT, 16        # text, or a number as it was written
+.set GV_ITEMS, 32       # list of values; a dictionary has its keys and values in turn
+.set GV_BYTES, 64
