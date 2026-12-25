@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=App Manager (Assembly)
+GenericName=Software Manager
+Comment=See, update and delete every installed app, and give apps a display scale of their own
+Exec=app-manager-asm
+Icon=app-manager-asm
+Terminal=false
+Categories=System;PackageManager;
+Keywords=assembly;update;upgrade;uninstall;remove;delete;terminator;apps;programs;packages;deb;flatpak;snap;appimage;scale;scaling;zoom;hidpi;
+StartupNotify=true
+StartupWMClass=app-manager-asm
