@@ -1,0 +1,267 @@
+# Where the program starts.
+.include "macros.inc"
+
+.section .text._start, "ax", @progbits
+.globl _start
+_start:
+    mov rbx, rsp                    # how many words, the words, 0, the variables
+    mov rax, [rbx]
+    lea rax, [rbx+rax*8+16]
+    mov [env_at], rax
+    call heap_init
+    call env_init
+    mov rdi, [rbx]
+    lea rsi, [rbx+8]
+    call main
+    mov edi, eax
+    call exit
+
+# rdi: how many words the command has, rsi: the words
+fn main
+    mov r12, rdi
+    mov r13, rsi
+    cmp r12, 2
+    jb 9f
+    mov rdi, [r13+8]
+    call len0
+    mov rbx, rdi
+    mov r14, rax
+    if_is rbx, r14, "--list", 1f
+    if_is rbx, r14, "--dump", 2f
+    if_is rbx, r14, "--plan", 3f
+9:  xor eax, eax
+    done
+1:  call list_apps
+    xor eax, eax
+    done
+2:  call dump_apps
+    xor eax, eax
+    done
+3:  cmp r12, 3
+    jb 9b
+    mov rdi, [r13+16]
+    call len0
+    inv dump_plans, , rax
+    xor eax, eax
+    done
+
+# rdi: a string with a zero at its end → rax: its length
+leaf len0
+    xor eax, eax
+1:  cmp byte ptr [rdi+rax], 0
+    je 2f
+    inc rax
+    jmp 1b
+2:  ret
+
+# Prints what the app would show. Changes nothing.
+fn list_apps
+    call scan
+    mov r15, rax
+    mov rbx, [r15+VEC_AT]
+    mov r12, [r15+VEC_LEN]
+    call sb_begin
+1:  test r12, r12
+    jz 9f
+    mov r13, [rbx]
+    mov rax, [r13+APP_SOURCE]
+    shl eax, 4
+    inv sb_pad, [source_names+rax], [source_names+rax+8], 9
+    inv sb_pad, [r13+APP_NAME], [r13+APP_NAME+8], 34
+    inv app_identifier, r13
+    inv sb_pad, rax, rdx, 40
+    call sb_begin
+    cmp qword ptr [r13+APP_SIZE], -1
+    je 2f
+    inv sb_size, [r13+APP_SIZE]
+2:  call sb_end
+    mov r14, rax
+    mov ecx, 9
+    sub ecx, edx
+    jle 4f
+    push rdx
+    push rcx
+3:  mov dil, 32
+    call sb_char
+    dec dword ptr [rsp]
+    jnz 3b
+    pop rcx
+    pop rdx
+4:  inv sb_str, r14, rdx
+    mov dil, 32
+    call sb_char
+    cmp qword ptr [r13+APP_ICON+8], 0
+    jne 5f
+    say_ "[no icon] "
+5:  cmp qword ptr [r13+APP_CLI], 0
+    je 6f
+    say_ "[cli] "
+6:  cmp qword ptr [r13+APP_LOCKED+8], 0
+    je 7f
+    say_ "[locked: "
+    inv sb_str, [r13+APP_LOCKED], [r13+APP_LOCKED+8]
+    say_ "] "
+7:  inv sb_str, [r13+APP_NOTE], [r13+APP_NOTE+8]
+    mov dil, 10
+    call sb_char
+    add rbx, 8
+    dec r12
+    jmp 1b
+9:  inv sb_flush, 1
+    call sb_end
+    done
+strs source_names, "Debian", "Flatpak", "Snap", "AppImage", "By hand"
+
+# rdi, rsi: text, rdx: letters: adds that many of it and a space, filled up with spaces
+fn sb_pad
+    mov r12, rdi
+    lea r13, [rdi+rsi]
+    mov r14, rdx
+1:  test r14, r14
+    jz 3f
+    cmp r12, r13
+    jae 2f
+    mov rdi, r12
+    call utf8_get
+    mov rbx, rdx
+    inv sb_str, r12, rbx
+    add r12, rbx
+    dec r14
+    jmp 1b
+2:  mov dil, 32
+    call sb_char
+    dec r14
+    jnz 2b
+3:  mov dil, 32
+    call sb_char
+    done
+
+# ---- for comparing with the other App Manager: everything that is known, a line each ----
+.macro field label, at
+    say_ "\label="
+    inv sb_str, [\at], [\at+8]
+    mov dil, 10
+    call sb_char
+.endm
+.macro number label, at
+    say_ "\label="
+    inv sb_num, [\at]
+    mov dil, 10
+    call sb_char
+.endm
+fn dump_list                        # rdi, rsi: label, rdx: list of strings
+    mov r12, rdi
+    mov r13, rsi
+    mov rbx, [rdx+VEC_AT]
+    mov r14, [rdx+VEC_LEN]
+1:  test r14, r14
+    jz 9f
+    inv sb_str, r12, r13
+    mov dil, '='
+    call sb_char
+    inv sb_str, [rbx], [rbx+8]
+    mov dil, 10
+    call sb_char
+    add rbx, 16
+    dec r14
+    jmp 1b
+9:  done
+fn dump_apps
+    call scan
+    mov rbx, [rax+VEC_AT]
+    mov r12, [rax+VEC_LEN]
+    call sb_begin
+1:  test r12, r12
+    jz 9f
+    mov r13, [rbx]
+    field "app", r13+APP_KEY
+    field "name", r13+APP_NAME
+    field "summary", r13+APP_SUMMARY
+    field "version", r13+APP_VERSION
+    number "size", r13+APP_SIZE
+    number "changed", r13+APP_CHANGED
+    field "icon", r13+APP_ICON
+    number "cli", r13+APP_CLI
+    number "scalable", r13+APP_SCALABLE
+    number "percent", r13+APP_PERCENT
+    field "locked", r13+APP_LOCKED
+    field "note", r13+APP_NOTE
+    lit rdi, rsi, "launcher"
+    lea rdx, [r13+APP_LAUNCHERS]
+    call dump_list
+    lit rdi, rsi, "program"
+    lea rdx, [r13+APP_PROGRAMS]
+    call dump_list
+    lit rdi, rsi, "token"
+    lea rdx, [r13+APP_TOKENS]
+    call dump_list
+    lit rdi, rsi, "file"
+    lea rdx, [r13+APP_FILES]
+    call dump_list
+    add rbx, 8
+    dec r12
+    jmp 1b
+9:  inv sb_flush, 1
+    call sb_end
+    done
+# rdi, rsi: key, or `all`
+fn dump_plans, 2
+    mov [rbp+v0], rdi
+    mov [rbp+v1], rsi
+    call scan
+    mov r15, rax
+    mov rbx, [rax+VEC_AT]
+    mov r12, [rax+VEC_LEN]
+1:  test r12, r12
+    jz 9f
+    mov r13, [rbx]
+    if_is [rbp+v0], [rbp+v1], "all", 2f
+    inv str_eq, [r13+APP_KEY], [r13+APP_KEY+8], [rbp+v0], [rbp+v1]
+    jno 8f
+2:  call sb_begin
+    field "app", r13+APP_KEY
+    inv plan_make, r13, r15
+    mov r14, rax
+    jnz 3f
+    field "refused", error
+    jmp 7f
+3:  lit rdi, rsi, "also"
+    mov rdx, [r14+PLAN_ALSO]
+    call dump_list
+    lit rdi, rsi, "remove"
+    mov rdx, [r14+PLAN_REMOVE]
+    call dump_list
+    lit rdi, rsi, "install"
+    mov rdx, [r14+PLAN_INSTALL]
+    call dump_list
+    lit rdi, rsi, "file"
+    mov rdx, [r14+PLAN_FILES]
+    call dump_list
+    lit rdi, rsi, "system"
+    mov rdx, [r14+PLAN_SYSTEM]
+    call dump_list
+    number "purges", r14+PLAN_PURGES
+    number "running", r14+PLAN_RUNNING
+    mov rax, [r14+PLAN_DATA]
+    mov r13, [rax+VEC_AT]
+    mov r14, [rax+VEC_LEN]
+4:  test r14, r14
+    jz 7f
+    say_ "data="
+    inv sb_num, [r13+LEFT_SURE]
+    mov dil, 32
+    call sb_char
+    inv sb_str, [r13], [r13+8]
+    say_ " | "
+    inv sb_str, [r13+LEFT_NOTE], [r13+LEFT_NOTE+8]
+    mov dil, 10
+    call sb_char
+    add r13, LEFT_BYTES
+    dec r14
+    jmp 4b
+7:  inv sb_flush, 1
+    call sb_end
+8:  add rbx, 8
+    dec r12
+    jmp 1b
+9:  done
