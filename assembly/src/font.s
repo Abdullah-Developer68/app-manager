@@ -101,6 +101,12 @@ fn font_table
 fn font_open, 4
     mov rbx, rcx
     mov r12d, edx
+    mov r8, rdi
+    mov rdi, rbx                    # nothing of the one that was there before
+    mov ecx, FONT_BYTES/8
+    xor eax, eax
+    rep stosq
+    mov rdi, r8
     call map_file
     test rax, rax
     jz 9f
@@ -658,9 +664,11 @@ fn shape, 6
     mov edi, ebx
     call fallback_for
     test eax, eax
-    js 3f
+    js 21f
     mov [rbp+v3], eax
     mov eax, edx
+    jmp 3f
+21: xor eax, eax                    # (a box, until there is a font that has it)
 3:  mov ebx, eax
     mov eax, [rbp+v3]
     shl eax, 16
@@ -734,7 +742,7 @@ leaf text_width
 .set MISSING, 64
 missing: .skip 4*MISSING            # letters no font has, or for which the right one was not asked for yet
 missing_count: .skip 8
-.globl fonts_wanted
+.globl fonts_wanted, missing, missing_count, fallbacks
 fonts_wanted: .skip 8               # not 0: a letter came up that no font here has
 # edi: a character → eax: which font has it, edx: its glyph there; eax below 0: none
 fn fallback_for

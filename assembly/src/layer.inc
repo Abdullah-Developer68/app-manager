@@ -66,7 +66,8 @@
 .set S_FRAME, 132                   # and a question when it was shown
 .set S_STATE, 136                   # what the desktop says about it
 .set S_ABOVE, 140                   # of a popup: how much of the title bar is above the window it belongs to
-.set S_BYTES, 144
+.set S_SHOWN, 144                  # there is a picture on it, as far as the desktop knows
+.set S_BYTES, 152
 
 .set TOPLEVEL, 1
 .set POPUP, 2

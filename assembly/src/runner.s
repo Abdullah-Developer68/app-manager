@@ -121,8 +121,15 @@ fn runner, 2
     mov eax, 2
     done
 
+# A zero belongs behind the last word
+fn words_end
+    inv vec_push_q, "offset r_words", 0
+    dec qword ptr [r_words+VEC_LEN]
+    done
+
 # Becomes the application, which then runs as if we had never been there. Comes back only when it could not be started → eax: 127
 fn run_plainly
+    call words_end
     inv exec, [r_words+VEC_AT], [env_at]
     mov rax, [r_words+VEC_AT]
     mov rbx, [rax]
@@ -349,6 +356,7 @@ fn family_live, 6
     .set l_pipe, v4
     mov [rbp+l_layered], rdi
     mov qword ptr [rbp+l_ended], 0
+    call words_end
     mov qword ptr [rbp+l_idle], 0
     # the pipe tells whether it became the program: then it closes without a word
     lea rdi, [rbp+l_pipe]

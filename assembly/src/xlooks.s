@@ -446,7 +446,7 @@ fn arrow_set, 2
     add rdx, 28
     cmp byte ptr [rdx-28+5], 32     # bits of a pixel
     jne 3b
-    mov rax, 0x000000ff00ff0010     # where red is, and how much of it, and where green is
+    mov rax, 0x00ff000800ff0010     # where red is, and how much of it, and green
     cmp [rdx-28+8], rax
     jne 3b
     cmp dword ptr [rdx-28+20], 0x00ff0018 # and what covers

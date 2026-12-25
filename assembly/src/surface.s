@@ -228,6 +228,14 @@ fn scale_tells
     mov [rbx+S_SCALE], eax
     call scale_known
     inv surface_fit, rbx
+    # (some programs draw nothing for a long time: the picture there is changes its size at once)
+    cmp dword ptr [rbx+S_ROLE], TOPLEVEL
+    jne 9f
+    cmp dword ptr [rbx+S_READY], 0
+    je 9f
+    cmp dword ptr [rbx+S_SHOWN], 0
+    je 9f
+    req [rbx+S_ID], 6
 9:  done
 # rbx: a surface: its scale is that of its screen
 leaf scale_known
@@ -383,7 +391,11 @@ fn ask_attach
     mov rax, [rbx+12]
     mov [r13+S_HX], rax
     done
-5:  inv wl_pass, rbx
+5:  xor eax, eax
+    cmp dword ptr [rbx+8], 0
+    setne al
+    mov [r13+S_SHOWN], eax
+    inv wl_pass, rbx
     done
 # rdi: surface that is a pointer
 fn cursor_fit
@@ -539,6 +551,7 @@ fn role_try, 1
     movzx eax, al
     mov [r12+S_HOLD], eax
     mov dword ptr [r12+S_READY], 0
+    mov dword ptr [r12+S_SHOWN], 0
     mov dword ptr [r12+S_PEND], 0
     mov dword ptr [r12+S_STATE], 0
     inv wl_new, "offset xdg_tells", r12
@@ -912,6 +925,10 @@ fn xdg_tells, 1
     cmp dword ptr [rbx+S_HOLD], 0
     je 6f
     mov dword ptr [rbx+S_HOLD], 0
+    xor eax, eax
+    cmp dword ptr [rbx+S_HB], 0
+    setne al
+    mov [rbx+S_SHOWN], eax
     req [rbx+S_ID], 1, [rbx+S_HB], [rbx+S_HX], [rbx+S_HY]
     req [rbx+S_ID], 9, 0, 0, 0x7fffffff, 0x7fffffff
 6:  mov eax, [rbx+S_FRAME]
@@ -919,7 +936,10 @@ fn xdg_tells, 1
     jz 61f
     mov dword ptr [rbx+S_FRAME], 0
     req [rbx+S_ID], 3, eax
-61: req [rbx+S_ID], 6
+61: # (GNOME takes a menu away again if this comes before its first picture)
+    cmp dword ptr [rbx+S_SHOWN], 0
+    je 9f
+    req [rbx+S_ID], 6
 9:  done
 7:  # edi: units, not below 0 → eax: pixels
     xor eax, eax

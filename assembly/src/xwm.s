@@ -1234,6 +1234,21 @@ edge_numbers: .byte 5, 1, 9, 8, 10, 2, 6, 4
 
 # What waits until everything that has come is dealt with
 fn layer_later
+    # a title with letters that need another font
+    cmp qword ptr [fonts_wanted], 0
+    je 2f
+    call fonts_more
+    jz 2f
+    mov rbx, [surfs]
+3:  test rbx, rbx
+    jz 2f
+    mov rdi, [rbx+S_BAR]
+    test rdi, rdi
+    jz 4f
+    call bar_again
+4:  mov rbx, [rbx+S_NEXT]
+    jmp 3b
+2:
     cmp qword ptr [names_old], 0
     je 1f
     call screens_name

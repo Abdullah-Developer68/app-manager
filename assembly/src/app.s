@@ -105,6 +105,12 @@ fn turn_once, MOST_FDS+2
     je 3f
     mov qword ptr [shown_once], 1
 2:  call show_frame
+    # letters came up that need another font
+    cmp qword ptr [fonts_wanted], 0
+    je 3f
+    call fonts_more
+    jz 3f
+    call damage_all
 3:  mov rdi, -1
     call wl_flush
     # what is waited for
