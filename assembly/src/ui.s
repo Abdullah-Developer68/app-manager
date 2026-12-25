@@ -485,6 +485,7 @@ fn put_cut
     shl eax, 16
     or eax, edx
     mov [sh_glyph+rcx*4], eax
+    mov byte ptr [sh_goes+rcx], 0
     cvtss2si ebx, dword ptr [sh_x+rcx*4]
     add ebx, r14d
     sub ebx, r15d

@@ -42,7 +42,10 @@ fn window_init
     call palette
     call pictures_init
     inv fonts_load, [desk_font], [desk_font+8]
-    done
+    jyes 9f
+    lit rdi, rsi, "app-manager-asm: there is no TrueType font to write with\n"
+    call die
+9:  done
 leaf scan_begin
     jmp rescan
 

@@ -56,8 +56,13 @@ fn fonts_load, 4
     mov r15, rax
     mov r14, rdx
     inv fonts_open, r15, r14
+    jyes 2f
+    call fonts_any
+    mov r15, rax
+    mov r14, rdx
+    inv fonts_open, r15, r14
     jno 8f
-    inv kept_write, "offset fonts_name", rbx, [rbp+v0], [rbp+v1], r15, r14
+2:  inv kept_write, "offset fonts_name", rbx, [rbp+v0], [rbp+v1], r15, r14
 9:  yes
 8:  no
 
@@ -115,7 +120,7 @@ fn fonts_ask, 12
     call argv_begin
     arg_lit "fc-list"
     arg_lit "-f"
-    arg_lit "%{weight} %{index} %{file}\n"
+    arg_lit "%{weight}:%{index} %{file}\n"
     call sb_begin
     # (what has a meaning in a pattern gets a backslash)
     xor ebx, ebx
@@ -160,7 +165,7 @@ fn fonts_ask, 12
     jno 5f
     mov r14, rax
     mov r15, rdx
-    inv find_byte, r14, r15, 32
+    inv find_byte, r14, r15, ':'
     cmp rax, -1
     je 4b
     mov [rbp+v4], rax
@@ -191,7 +196,11 @@ fn fonts_ask, 12
     jmp 7f
 6:  call sb_end
     done
-7:  # no such family as a file we can read: what the desktop would take for sans-serif
+7:  # no such family as a file we can read
+    call fonts_any
+    done
+# What the desktop takes for sans-serif → rax, rdx: a line for fonts_open
+fn fonts_any
     call argv_begin
     arg_lit "fc-match"
     arg_lit "-f"

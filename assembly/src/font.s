@@ -28,19 +28,21 @@
 .balign 16
 .globl fonts, ts_size, ts_font, ts_color, ts_line
 fonts: .skip FONTS*FONT_BYTES
+opening: .skip FONT_BYTES
 fallbacks: .skip 8                  # how many there are behind the three
 ts_size: .skip 4                    # of the text that is written, in units (64 are a pixel)
 ts_font: .skip 4
 ts_color: .skip 4
 ts_line: .skip 4                    # the height of its lines, in units
 .set LETTERS, 4096
-.globl sh_count, sh_width, sh_x, sh_at, sh_glyph
+.globl sh_count, sh_width, sh_x, sh_at, sh_glyph, sh_goes
 sh_count: .skip 8                   # the line that was shaped last
 sh_width: .skip 8
 .balign 16
 sh_glyph: .skip LETTERS*4           # its glyphs, with the font in the upper half
 sh_x: .skip LETTERS*4               # where each begins, in units, as floats
 sh_at: .skip LETTERS*4              # which byte of the text it stands for
+sh_goes: .skip LETTERS+8            # and which way it is written, see goes
 .balign 16
 points: .skip 12*8192               # an outline: x, y, on the curve or a control point
 point_count: .skip 8
@@ -98,11 +100,12 @@ fn font_table
 9:  no
 
 # rdi, rsi: file, edx: which one in it, rcx: where to → yes if it is a font that can be used
-fn font_open, 4
-    mov rbx, rcx
-    mov r12d, edx
+fn font_open, 5
+    mov [rbp+v4], rcx
+    movzx r12d, dx                  # (the rest is a weight, for files with all of them)
     mov r8, rdi
-    mov rdi, rbx                    # nothing of the one that was there before
+    mov ebx, offset opening         # what is there stays until this one has turned out to be good
+    mov rdi, rbx
     mov ecx, FONT_BYTES/8
     xor eax, eax
     rep stosq
@@ -205,7 +208,11 @@ fn font_open, 4
     call 81f
     jz 7f
     inv find_kerns, rbx, rax
-7:  yes
+7:  mov rsi, rbx
+    mov rdi, [rbp+v4]
+    mov ecx, FONT_BYTES/8
+    rep movsq
+    yes
 8:  call 81f                        # a table there has to be
     jz 82f
     ret
@@ -615,7 +622,7 @@ leaf glyph_width
     ret
 
 # Places the letters of a line. rdi, rsi: text, in the size and font that are set → sh_…
-fn shape, 6
+fn shape, 7
     mov r12, rdi
     lea r13, [rdi+rsi]
     mov [rbp+v0], rdi
@@ -625,6 +632,7 @@ fn shape, 6
     mov eax, [ts_font]
     mov [rbp+v3], eax
     mov dword ptr [rbp+v2], -1      # the one before
+    mov dword ptr [rbp+v5], 0       # whether it reaches over to the next (Arabic)
 1:  cmp r12, r13
     jae 8f
     cmp r14d, LETTERS
@@ -649,11 +657,23 @@ fn shape, 6
 11: add r12, rdx
     jmp 1b
 2:  mov [rbp+v4], rdx
+    mov [rbp+v6], eax               # what it is in the text
+    mov [rbp+v6+4], edx
     mov ebx, eax
     mov ecx, 32                     # (a tab or the end of a line inside of one)
     cmp ebx, 32
     cmovb ebx, ecx
-    mov eax, [ts_font]
+    inv goes, rbx
+    mov [sh_goes+r14], al
+    xor ecx, ecx
+    lea eax, [rbx-0x600]
+    cmp eax, 0x100
+    jae 22f
+    inv arabic, rbx, [rbp+v5], [rbp+v4]
+    mov ebx, eax
+    mov [rbp+v4], rdx
+22: mov [rbp+v5], ecx
+23: mov eax, [ts_font]
     mov [rbp+v3], eax
     imul edi, eax, FONT_BYTES
     add edi, offset fonts
@@ -664,10 +684,20 @@ fn shape, 6
     mov edi, ebx
     call fallback_for
     test eax, eax
-    js 21f
+    js 24f
     mov [rbp+v3], eax
     mov eax, edx
     jmp 3f
+24: # (without its look between others, then)
+    mov eax, [rbp+v6]
+    cmp eax, 0x600
+    jb 21f
+    cmp eax, ebx
+    je 21f
+    mov ebx, eax
+    mov eax, [rbp+v6+4]
+    mov [rbp+v4], rax
+    jmp 23b
 21: xor eax, eax                    # (a box, until there is a font that has it)
 3:  mov ebx, eax
     mov eax, [rbp+v3]
@@ -1439,6 +1469,7 @@ leaf make_lut
 # Writes a part of the line that was shaped. edi: x, esi: y of its upper edge, in units; edx: its first letter, ecx: the one behind the
 # last
 fn put_shaped, 8
+    mov qword ptr [rbp+v6], 0       # a part from right to left: where it ends and begins
     mov r13d, edx
     mov r14d, ecx
     cvtsi2ss xmm0, edi
@@ -1494,8 +1525,31 @@ fn put_shaped, 8
     jg 9f
 2:  cmp r13d, r14d
     jae 9f
+    cmp r13d, [rbp+v6]
+    jb 23f
+    cmp byte ptr [sh_goes+r13], 1
+    je 21f
     movss xmm0, [sh_x+r13*4]
-    addss xmm0, [rbp+v0]
+    jmp 24f
+21: # as far as the last such letter before one that goes the other way
+    mov [rbp+v6+4], r13d
+    mov eax, r13d
+22: inc eax
+    mov [rbp+v6], eax
+221: cmp eax, r14d
+    jae 23f
+    movzx ecx, byte ptr [sh_goes+rax]
+    cmp ecx, 1
+    je 22b
+    inc eax
+    cmp ecx, 2
+    je 221b
+23: mov eax, [rbp+v6]
+    movss xmm0, [sh_x+rax*4]
+    mov eax, [rbp+v6+4]
+    addss xmm0, [sh_x+rax*4]
+    subss xmm0, [sh_x+r13*4+4]
+24: addss xmm0, [rbp+v0]
     mulss xmm0, [px_unit]
     mulss xmm0, [f_four]
     cvtss2si eax, xmm0              # quarters of a pixel
@@ -1504,8 +1558,10 @@ fn put_shaped, 8
     sar eax, 2
     mov [rbp+v4], eax
     cmp eax, [clip+8]
-    jge 9f                          # (the rest is further right)
-    mov edi, [sh_glyph+r13*4]
+    jl 25f
+    cmp r13d, [rbp+v6]
+    jae 9f                          # (the rest is further right)
+25: mov edi, [sh_glyph+r13*4]
     mov esi, [rbp+v2]
     call letter
     inc r13d
