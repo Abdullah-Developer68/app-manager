@@ -499,8 +499,16 @@ fn round_box, 14
     mov esi, [rbp+rb_x1]
     sub esi, r13d
     mov edx, r13d
-    mov ecx, [rbp+rb_color]
     lea r8, [corner+r13]
+    # (in a circle of an odd width both would have the column in the middle)
+    mov eax, [rbp+rb_x0]
+    add eax, r13d
+    sub eax, esi
+    jle 60f
+    add esi, eax
+    sub edx, eax
+    add r8, rax
+60: mov ecx, [rbp+rb_color]
     call mask_row
     cmp dword ptr [rbp+rb_kind], FULL
     je 61f

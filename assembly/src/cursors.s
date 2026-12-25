@@ -7,6 +7,7 @@
 .section .bss
 .balign 8
 shapes: .skip 8                     # the display server draws them
+.globl cur_theme, cur_size
 cur_surface: .skip 8
 cur_shape: .skip 4                  # the one that is shown, -1: not known
 cur_theme: .skip 16
@@ -111,57 +112,17 @@ fn read_cursor, 4
     jnz 2f
     inv cursor_file, [rbp+v0], [rbp+v1], [old_names+rbx], [old_names+rbx+8]
     jz 9f
-2:  mov r13, rax                    # the file
-    mov r14, rdx
-    # which of its pictures is closest in size
-    mov ecx, [r13+12]               # how many
-    mov eax, [r13+4]                # the first entry of the table
-    lea rsi, [r13+rax]
-    mov edi, [cur_size]
-    imul edi, [r12+K_SCALE]
-    mov r8d, 0x7fffffff             # the best so far
-    xor r15d, r15d
-3:  test ecx, ecx
-    jz 5f
-    dec ecx
-    lea rax, [rsi+12]
-    sub rax, r13
-    cmp rax, r14
-    ja 5f
-    cmp dword ptr [rsi], 0xfffd0002 # a picture
-    jne 4f
-    mov eax, [rsi+4]
-    sub eax, edi
-    mov edx, eax
-    neg edx
-    cmovns eax, edx
-    cmp eax, r8d
-    jae 4f
-    mov r8d, eax
-    mov r15d, [rsi+8]
-4:  add rsi, 12
-    jmp 3b
-5:  test r15d, r15d
+2:  mov ecx, [cur_size]
+    imul ecx, [r12+K_SCALE]
+    inv cursor_best, rax, rdx, rcx
     jz 9f
-    lea rax, [r15+36]
-    cmp rax, r14
-    ja 9f
-    lea rbx, [r13+r15]
+    mov rbx, rax
     mov eax, [rbx+16]
     mov ecx, [rbx+20]
-    cmp eax, 512
-    ja 9f
-    cmp ecx, 512
-    ja 9f
     mov [r12+K_W], eax
     mov [r12+K_H], ecx
     imul eax, ecx
-    test eax, eax
-    jz 9f
     lea r13d, [rax*4]
-    lea rax, [r15+r13+36]
-    cmp rax, r14
-    ja 9f
     # the point, in pixels of the desktop
     mov eax, [rbx+24]
     xor edx, edx
@@ -201,6 +162,61 @@ fn read_cursor, 4
     req r15d, 0, eax, 0, [r12+K_W], [r12+K_H], ecx, 0
     req r15d, 1
 9:  done
+# rdi, rsi: a cursor file, edx: a size in pixels → rax: the head of the picture that comes closest: its width is at 16, its height at 20, the
+# point that points at 24 and 28, its pixels are at 36
+fn cursor_best, 1
+    mov r13, rdi
+    mov r14, rsi
+    mov edi, edx
+    mov ecx, [r13+12]               # how many
+    mov eax, [r13+4]                # the first entry of the table
+    lea rsi, [r13+rax]
+    mov r8d, 0x7fffffff             # the best so far
+    xor r15d, r15d
+3:  test ecx, ecx
+    jz 5f
+    dec ecx
+    lea rax, [rsi+12]
+    sub rax, r13
+    cmp rax, r14
+    ja 5f
+    cmp dword ptr [rsi], 0xfffd0002 # a picture
+    jne 4f
+    mov eax, [rsi+4]
+    sub eax, edi
+    mov edx, eax
+    neg edx
+    cmovns eax, edx
+    cmp eax, r8d
+    jae 4f
+    mov r8d, eax
+    mov r15d, [rsi+8]
+4:  add rsi, 12
+    jmp 3b
+5:  test r15d, r15d
+    jz 9f
+    lea rax, [r15+36]
+    cmp rax, r14
+    ja 9f
+    lea rbx, [r13+r15]
+    mov eax, [rbx+16]
+    mov ecx, [rbx+20]
+    cmp eax, 512
+    ja 9f
+    cmp ecx, 512
+    ja 9f
+    imul eax, ecx
+    test eax, eax
+    jz 9f
+    lea eax, [rax*4]
+    lea rax, [r15+rax+36]
+    cmp rax, r14
+    ja 9f
+    mov rax, rbx
+    test rax, rax
+    done
+9:  no
+
 .section .rodata
 cursor_mem: .asciz "app-manager-cursor"
 

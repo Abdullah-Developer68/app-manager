@@ -2,9 +2,13 @@
 .include "macros.inc"
 
 .section .rodata
-fonts_name: .ascii "fonts"
+fonts_name: .ascii "fonts-bold"     # (without its end for the window)
 .balign 4
-wanted: .long 80, 100, 180          # regular, medium and semibold, as fontconfig counts them
+wanted: .long 80, 100, 180, 200     # regular, medium and semibold, as fontconfig counts them; bold instead of semibold for title bars
+.section .bss
+.balign 8
+.globl fonts_bold
+fonts_bold: .skip 8                 # title bars it is
 
 # rdi, rsi: the family → yes if there are letters to write with
 fn fonts_load, 4
@@ -31,17 +35,21 @@ fn fonts_load, 4
     mov [rbp+v1], rdx
     mov r8, rax
     mov r9, rdx
-    inv kept_read, "offset fonts_name", 5, r8, r9
+    mov ebx, 5
+    mov eax, 10
+    cmp qword ptr [fonts_bold], 0
+    cmovne ebx, eax
+    inv kept_read, "offset fonts_name", rbx, r8, r9
     test rax, rax
     jz 1f
     inv fonts_open, rax, rdx
     jyes 9f
 1:  inv fonts_ask, r12, r13
-    mov rbx, rax
+    mov r15, rax
     mov r14, rdx
-    inv fonts_open, rbx, r14
+    inv fonts_open, r15, r14
     jno 8f
-    inv kept_write, "offset fonts_name", 5, [rbp+v0], [rbp+v1], rbx, r14
+    inv kept_write, "offset fonts_name", rbx, [rbp+v0], [rbp+v1], r15, r14
 9:  yes
 8:  no
 
@@ -132,7 +140,10 @@ fn fonts_ask, 12
 3:  mov eax, [rbp+v11]
     cmp eax, 3
     jae 6f
-    mov r12d, [wanted+rax*4]
+    cmp eax, 2
+    jb 31f
+    add eax, [fonts_bold]
+31: mov r12d, [wanted+rax*4]
     mov r13d, 0x7fffffff            # how far off
     lea rdi, [rbp+v3]
     inv cursor_init, , [rbx+PROC_OUT], [rbx+PROC_OUT+8]

@@ -4,14 +4,14 @@
 
 .set OUT_ROOM, 65536
 .set IN_ROOM, 65536
-.set OBJECTS, 4096
+.set OBJECTS, 20480                 # (the display layer passes on Xwayland's own, whose numbers are the lower ones)
 .set THEIRS, 1024
 .set FDS, 64
 .set SCREENS, 16
 
 .section .bss
 .balign 16
-.globl wl_what, wl_fd, wl_registry
+.globl wl_what, wl_fd, wl_registry, out, out_len, in_data, objects, next_id, first_own, others_gone
 wl_fd: .skip 8
 out: .skip OUT_ROOM+64
 out_len: .skip 8
@@ -24,6 +24,8 @@ in_fds_len: .skip 8
 objects: .skip OBJECTS*16           # ours: who listens to each, and with what
 theirs: .skip THEIRS*16             # those the display server made
 next_id: .skip 8
+first_own: .skip 8                  # objects with a lower number belong to somebody we speak for…
+others_gone: .skip 8                # …and this is told when one of those is gone (rdx: what was said)
 free_ids: .skip OBJECTS*4
 free_count: .skip 8
 wl_registry: .skip 8
@@ -198,12 +200,40 @@ leaf wl_text
     rep movsb
     ret
 
+# rdi: a whole message by somebody else: it goes out as it is
+leaf wl_pass
+    push rdi
+    movzx ecx, word ptr [rdi+6]
+    add rcx, [out_len]
+    cmp rcx, OUT_ROOM
+    jbe 1f
+    push rdi
+    mov rdi, -1
+    call wl_flush
+    pop rdi
+1:  pop rsi
+    movzx ecx, word ptr [rsi+6]
+    mov rdi, [out_len]
+    add [out_len], rcx
+    add rdi, offset out
+    rep movsb
+    ret
+
 # Sends what has been written. rdi: a descriptor that goes with it, or -1
-fn wl_flush, 10
-    mov r12, rdi
-    mov r13d, offset out
-1:  mov r14, [out_len]
-    lea rax, [out+r14]
+fn wl_flush
+    mov rcx, rdi
+    inv send_all, [wl_fd], "offset out", [out_len]
+    jyes 1f
+    mov qword ptr [quit], 1         # nobody is listening any more
+1:  mov qword ptr [out_len], 0
+    done
+# rdi: a connection, rsi, rdx: what to send there, rcx: a descriptor that goes with it, or -1 → yes if it was sent
+fn send_all, 10
+    mov rbx, rdi
+    mov r13, rsi
+    lea r14, [rsi+rdx]
+    mov r12, rcx
+1:  mov rax, r14
     sub rax, r13
     jz 9f
     mov [rbp+v1], r13               # iovec
@@ -216,7 +246,7 @@ fn wl_flush, 10
     lea rax, [rbp+v1]
     mov [rbp+v8+16], rax
     mov qword ptr [rbp+v8+24], 1
-    cmp r12, -1
+    cmp r12d, -1
     je 2f
     mov qword ptr [control], 20
     mov dword ptr [control+8], 1    # SOL_SOCKET
@@ -225,7 +255,7 @@ fn wl_flush, 10
     mov dword ptr [control+20], 0
     mov qword ptr [rbp+v8+32], offset control
     mov qword ptr [rbp+v8+40], 24
-2:  mov rdi, [wl_fd]
+2:  mov rdi, rbx
     lea rsi, [rbp+v8]
     mov edx, 0x4000                 # MSG_NOSIGNAL
     sys 46                          # sendmsg
@@ -236,21 +266,19 @@ fn wl_flush, 10
     add r13, rax
     mov r12, -1
     jmp 1b
-8:  mov qword ptr [quit], 1         # nobody is listening any more
-9:  mov qword ptr [out_len], 0
-    done
+9:  yes
+8:  no
 # iovec is [rbp+v1], [rbp+v0]: a place and a length, the lower one first
 
 # ---- messages from it ----
-# Reads what has come and passes it on. → yes as long as the connection holds
-fn wl_read, 10
-1:  mov rax, [in_len]
-    lea rcx, [in_data+rax]
-    mov [rbp+v1], rcx
-    mov ecx, IN_ROOM
-    sub rcx, rax
-    mov [rbp+v0], rcx
-    xor eax, eax
+# Reads what is there, without waiting. rdi: a connection, rsi, rdx: where to and how much, rcx: where descriptors go (FDS of them, and
+# how many there are after that) → rax: bytes, 0 when there is nothing now, -1 when the other side has gone
+fn receive, 10
+    mov rbx, rdi
+    mov r14, rcx
+    mov [rbp+v1], rsi
+    mov [rbp+v0], rdx
+1:  xor eax, eax
     lea rdi, [rbp+v8]
     mov ecx, 7
     rep stosq
@@ -259,17 +287,17 @@ fn wl_read, 10
     mov qword ptr [rbp+v8+24], 1
     mov qword ptr [rbp+v8+32], offset control
     mov qword ptr [rbp+v8+40], 256
-    mov rdi, [wl_fd]
+    mov rdi, rbx
     lea rsi, [rbp+v8]
     mov edx, 0x40000040             # do not wait; descriptors are closed in programs that are started
     sys 47                          # recvmsg
     cmp rax, -4
     je 1b
     cmp rax, -11
-    je 9f
+    je 7f
     test rax, rax
     jle 8f
-    add [in_len], rax
+    mov r15, rax
     # descriptors
     mov rbx, [rbp+v8+40]            # how long the additions are
     mov r12d, offset control
@@ -289,11 +317,11 @@ fn wl_read, 10
 21: test esi, esi
     jz 3f
     mov eax, [rdx]
-    mov rcx, [in_fds_len]
+    mov rcx, [r14+4*FDS]
     cmp ecx, FDS
     jae 3f
-    mov [in_fds+rcx*4], eax
-    inc qword ptr [in_fds_len]
+    mov [r14+rcx*4], eax
+    inc qword ptr [r14+4*FDS]
     add rdx, 4
     dec esi
     jmp 21b
@@ -301,7 +329,37 @@ fn wl_read, 10
     and r13, -8
     add r12, r13
     jmp 2b
-4:  # the messages that are complete
+4:  mov rax, r15
+    done
+7:  xor eax, eax
+    done
+8:  mov rax, -1
+    done
+# rdi: descriptors that came, as above → eax: the first of them, or -1
+leaf take_fd
+    mov eax, -1
+    mov rcx, [rdi+4*FDS]
+    test rcx, rcx
+    jz 9f
+    mov eax, [rdi]
+    dec rcx
+    mov [rdi+4*FDS], rcx
+    lea rsi, [rdi+4]
+    rep movsd
+9:  ret
+
+# Reads what has come and passes it on. → yes as long as the connection holds
+fn wl_read
+    mov rax, [in_len]
+    mov edx, IN_ROOM
+    sub rdx, rax
+    lea rsi, [in_data+rax]
+    inv receive, [wl_fd], , , "offset in_fds"
+    test rax, rax
+    jz 9f
+    js 8f
+    add [in_len], rax
+    # the messages that are complete
     xor r12d, r12d
 5:  mov rax, [in_len]
     sub rax, r12
@@ -372,6 +430,8 @@ fn display_says
     mov eax, [rbx+8]
     cmp eax, OBJECTS
     jae 9f
+    cmp eax, [first_own]
+    jb 3f
     mov ecx, eax
     shl ecx, 4
     mov qword ptr [objects+rcx], 0
@@ -381,19 +441,13 @@ fn display_says
     mov [free_ids+rcx*4], eax
     inc qword ptr [free_count]
 9:  done
+3:  lea rdx, [rbx+8]
+    call qword ptr [others_gone]
+    done
 # → eax: the descriptor that came with the message that is being read, or -1
 leaf wl_take_fd
-    mov eax, -1
-    mov rcx, [in_fds_len]
-    test rcx, rcx
-    jz 9f
-    mov eax, [in_fds]
-    dec rcx
-    mov [in_fds_len], rcx
     mov edi, offset in_fds
-    mov esi, offset in_fds+4
-    rep movsd
-9:  ret
+    jmp take_fd
 
 # Sends what has been written and waits for an answer to everything: what the display server says until then is passed on
 fn wl_roundtrip, 1
@@ -442,27 +496,9 @@ w_shapes: .skip 8
 w_activation: .skip 8
 seat_version: .skip 8
 comp_version: .skip 8
-.section .rodata
-.macro wanted name, most, at, listener, version=0
-    .pushsection .rodata.text, "a", @progbits
-771: .ascii "\name"
-772: .byte 0
-    .popsection
-    .quad 771b, 772b-771b, \most, \at, \listener, \version
-.endm
-.balign 8
-wants:
-    wanted "wl_compositor", 6, w_compositor, wl_nobody, comp_version
-    wanted "wl_shm", 1, w_shm, wl_nobody
-    wanted "xdg_wm_base", 5, w_base, base_says
-    wanted "wl_seat", 8, w_seat, seat_says, seat_version
-    wanted "wl_data_device_manager", 3, w_data, wl_nobody
-    wanted "wp_viewporter", 1, w_views, wl_nobody
-    wanted "wp_fractional_scale_manager_v1", 1, w_fractional, wl_nobody
-    wanted "wp_cursor_shape_manager_v1", 1, w_shapes, wl_nobody
-    wanted "xdg_activation_v1", 1, w_activation, wl_nobody
-    .quad 0
-
+.globl wl_wants, wl_screens
+wl_wants: .skip 8                   # what of all that is asked for: a table of `wanted`
+wl_screens: .skip 8                 # and the screens too
 leaf wl_registry_get
     sub rsp, 8
     inv wl_new, "offset registry_says", 0
@@ -479,7 +515,7 @@ fn registry_says
     lea r15d, [r14+4]
     and r15d, -4
     mov r15d, [rbx+r15+8]           # its version
-    mov r12d, offset wants
+    mov r12, [wl_wants]
 1:  cmp qword ptr [r12], 0
     je 7f
     lea rdi, [rbx+8]
@@ -501,6 +537,8 @@ fn registry_says
     call 8f
     done
 7:  # the screens: only of use when there is nothing better to tell the scale from
+    cmp qword ptr [wl_screens], 0
+    je 9f
     lea rdi, [rbx+8]
     if_is rdi, r14, "wl_output", 71f
     done

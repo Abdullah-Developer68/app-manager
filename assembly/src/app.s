@@ -18,6 +18,21 @@ shown_once: .skip 8
 .section .text
 .balign 8
 
+# What of the display server's the window makes use of
+.section .rodata
+.balign 8
+app_wants:
+    wanted "wl_compositor", 6, w_compositor, wl_nobody, comp_version
+    wanted "wl_shm", 1, w_shm, wl_nobody
+    wanted "xdg_wm_base", 5, w_base, base_says
+    wanted "wl_seat", 8, w_seat, seat_says, seat_version
+    wanted "wl_data_device_manager", 3, w_data, wl_nobody
+    wanted "wp_viewporter", 1, w_views, wl_nobody
+    wanted "wp_fractional_scale_manager_v1", 1, w_fractional, wl_nobody
+    wanted "wp_cursor_shape_manager_v1", 1, w_shapes, wl_nobody
+    wanted "xdg_activation_v1", 1, w_activation, wl_nobody
+    .quad 0
+
 # What has to be known before anything can be drawn
 fn window_init
     inv checks_init, "offset checks"
@@ -40,6 +55,8 @@ fn run_window
     call scan_begin
     call wl_connect
     jno 8f
+    mov qword ptr [wl_wants], offset app_wants
+    mov qword ptr [wl_screens], 1
     call wl_registry_get
     mov rdi, -1
     call wl_flush

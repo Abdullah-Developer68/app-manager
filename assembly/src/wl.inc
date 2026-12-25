@@ -37,3 +37,14 @@
 .set B_STALE, 64                    # what has changed since it was drawn: left, top, right, bottom
 .set B_BYTES, 80
 .set BUFFERS, 4
+
+# ---- what is wanted of the display server ----
+# wanted NAME, VERSION, WHERE, WHO, HOWMUCH: the interface, the newest version of it we know, where its object goes, who listens to it, and
+# where its version goes
+.macro wanted name, most, at, listener, version=0
+    .pushsection .rodata.text, "a", @progbits
+771: .ascii "\name"
+772: .byte 0
+    .popsection
+    .quad 771b, 772b-771b, \most, \at, \listener, \version
+.endm
