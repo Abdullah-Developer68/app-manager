@@ -12,8 +12,10 @@ error: .skip 16                     # why the last thing that failed did
 .set HEAP_BYTES, 0x100000000
 
 leaf heap_init
+    sub rsp, 8
     mov rdi, HEAP_BYTES
     call map_private
+    add rsp, 8
     mov [heap_at], rax
     mov rcx, HEAP_BYTES
     add rcx, rax
@@ -31,6 +33,20 @@ leaf alloc
     ret
 1:  lit rdi, rsi, "out of memory\n"
     jmp die
+
+# What is taken from here on can be given back all at once. → rax: a mark
+leaf heap_mark
+    mov rax, [heap_at]
+    ret
+# rdi: a mark: gives back what was taken since
+leaf heap_release
+    mov rcx, [heap_at]
+    mov [heap_at], rdi
+    sub rcx, rdi
+    shr rcx, 3
+    xor eax, eax
+    rep stosq
+    ret
 
 # rdi, rsi: string, rdx: table (see `strs`) → yes if it is in there
 fn in_table

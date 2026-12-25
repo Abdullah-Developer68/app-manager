@@ -234,6 +234,15 @@ fn overdue
     no
 8:  yes
 
+# Gets new package lists for apt → yes, or no with an `error`
+fn refresh_lists
+    call helper_begin
+    jno 9f
+    arg_lit "refresh"
+    call argv_end
+    inv run_command, rax, 1
+9:  done
+
 # rdi: source, rsi: an empty CHK_…: asks the source what is new. Takes seconds.
 fn check_source
     mov r12, rdi
@@ -790,6 +799,10 @@ fn mark_updates, 2
     inv str_eq, [r14+OFF_OLD], [r14+OFF_OLD+8], [r13+APP_VERSION], [r13+APP_VERSION+8]
     jno 7f
 6:  mov [r13+APP_UPDATE], r14
+    cmp qword ptr [r14+OFF_OLD+8], 0
+    jne 7f
+    inv dup, [r13+APP_VERSION], [r13+APP_VERSION+8]
+    ststr r14+OFF_OLD, rax, rdx
 7:  add rbx, 8
     dec r12
     jmp 4b

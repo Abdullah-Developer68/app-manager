@@ -9,11 +9,8 @@ user_root: .skip 16                 # where the user's own ones are
 .section .rodata
 n_user_dir: .asciz "FLATPAK_USER_DIR"
 
-# rdi: map of applications: adds the Flatpaks
-fn flatpak_list, 10
-    .set l_text, v0
-    .set l_cur, v3
-    mov r15, rdi
+# Finds out where the user's own ones are
+fn flatpak_root
     mov edi, offset n_user_dir
     call getenv
     test rax, rax
@@ -21,6 +18,13 @@ fn flatpak_list, 10
     lit rdx, rcx, ".local/share/flatpak"
     inv join, [home], [home+8]
 1:  ststr user_root, rax, rdx
+    done
+
+# rdi: map of applications: adds the Flatpaks
+fn flatpak_list, 10
+    .set l_text, v0
+    .set l_cur, v3
+    mov r15, rdi
     # Flatpak touches `.changed` after everything it installs, updates or removes, for others to notice.
     call state_begin
     lit rdi, rsi, "/var/lib/flatpak/.changed"

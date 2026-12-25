@@ -6,6 +6,8 @@
 .globl env_at
 env_at: .skip 8                     # the variables this program was given
 argv_list: .skip VEC_SIZE
+.set CHILD_HEAP, 65536
+child_heap: .skip CHILD_HEAP
 spare: .skip 32
 
 # rdi: → rax, rdx: the variable of this name (zero at its end), rax 0 if there is none
@@ -105,7 +107,9 @@ fn proc_start, 4
     mov [r14+PROC_INFD], rax
 2:  mov rax, r14
     done
-5:  # the child
+5:  # the child. When a task starts it, the heap here is one that the task goes on writing into: this process needs a place of its own.
+    mov qword ptr [heap_at], offset child_heap
+    mov qword ptr [heap_end], offset child_heap+CHILD_HEAP
     test r13, P_GROUP
     jz 51f
     xor edi, edi
@@ -178,7 +182,7 @@ leaf signal_default
     ret
 
 # rdi: words, rsi: variables. Looks along PATH; comes back only when there is no such program.
-fn exec, 2
+fn exec, 3
     mov r12, rdi
     mov [rbp+v0], rsi
     mov r13, [r12]
@@ -212,11 +216,14 @@ fn exec, 2
     mov rax, r15
     sub rax, rbx
 6:  mov [rbp+v1], rax
-    inv join, rbx, rax, r13, r14
+    call heap_mark
+    mov [rbp+v2], rax
+    inv join, rbx, [rbp+v1], r13, r14
     mov rdi, rax
     mov rsi, r12
     mov rdx, [rbp+v0]
     sys 59
+    inv heap_release, [rbp+v2]
     add rbx, [rbp+v1]
     inc rbx
     jmp 5b

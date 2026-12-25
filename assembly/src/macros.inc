@@ -221,7 +221,8 @@
 .set APP_NAMED, 344     # the launcher it is named after
 .set APP_LOWER, 352     # its name in lower case
 .set APP_PICTURE, 368   # its icon, drawn
-.set APP_BYTES, 384
+.set APP_RANK, 384        # how well it answers the search
+.set APP_BYTES, 392
 
 .set DEBIAN, 0
 .set FLATPAK, 1
@@ -354,6 +355,7 @@
 .set JOB_PERCENT, 72    # in tenths, -1 when it is not known
 .set JOB_STOP, 80       # the window wants it to stop
 .set JOB_PIPE, 88
+.set JOB_HALF, 96       # a first part of the result is there
 .set JOB_BYTES, 128
 
 .set FAILED, 0

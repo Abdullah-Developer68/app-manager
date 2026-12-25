@@ -162,6 +162,7 @@ fn env_init, 4
     mov edi, offset n_lang
     call getenv
 3:  ststr locale, rax, rdx
+    call flatpak_root
     done
 
 # rdi: list of folders, rsi, rdx: more of them with `:` between

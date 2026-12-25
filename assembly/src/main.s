@@ -31,6 +31,7 @@ fn main
     if_is rbx, r14, "--plan", 3f
     if_is rbx, r14, "--test", 4f
     if_is rbx, r14, "--updates", 5f
+    if_is rbx, r14, "--draw", 6f
 9:  xor eax, eax
     done
 1:  call list_apps
@@ -52,6 +53,10 @@ fn main
     done
 5:  call list_updates
     xor eax, eax
+    done
+6:  lea rsi, [r13+16]
+    lea rdi, [r12-2]
+    call draw_to_file
     done
 
 # rdi: a string with a zero at its end → rax: its length
