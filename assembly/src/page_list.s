@@ -76,7 +76,8 @@ fn list_rows, 8
     at eax, ecx, edx, esi
     mov r14d, esi                   # how high it is
     # as far as it can go
-    imul rax, r12, ROW
+    movsxd rax, dword ptr [row_h]
+    imul rax, r12
     lea rax, [rax+12*U]
     sub rax, r14
     mov ecx, 0
@@ -99,18 +100,19 @@ fn list_rows, 8
     mov ecx, 0
     cmovs rax, rcx
     xor edx, edx
-    mov ecx, ROW
+    mov ecx, [row_h]
     div rcx
     mov rbx, rax
 2:  cmp rbx, r12
     jae 3f
-    imul edx, ebx, ROW
+    mov edx, ebx
+    imul edx, [row_h]
     add edx, [page+4]
     add edx, 38*U
     sub edx, [scroll]
     mov eax, edx
     call dev
-    cmp eax, [clip+12]
+    cmp eax, [view+12]              # (not `clip`: its place is needed even if it is not drawn again)
     jge 3f
     mov edi, ebx
     mov esi, [page]
@@ -277,7 +279,8 @@ fn row_begin, 6
     mov r14d, ecx
     lea eax, [r12+6*U]
     lea ecx, [r14-12*U]
-    at eax, r13d, ecx, ROW
+    mov edx, [row_h]
+    at eax, r13d, ecx, edx
     mov edi, offset do_select
     mov rsi, rbx
     xor edx, edx

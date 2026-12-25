@@ -215,9 +215,11 @@ fn reveal_selected
     call selected_row
     test rax, rax
     js 9f
-    imul rax, rax, ROW
-    mov ecx, [page+12]
-    sub ecx, 32*U+ROW
+    movsxd rcx, dword ptr [row_h]
+    imul rax, rcx
+    neg ecx
+    add ecx, [page+12]
+    sub ecx, 32*U
     sar ecx, 1
     sub rax, rcx
     mov ecx, 0
@@ -245,11 +247,13 @@ fn step_selected
     cmovg r12, rcx
 1:  inv select, [rows+r12*8]
     # as little as it takes to see it
-    imul rax, r12, ROW
+    movsxd rax, dword ptr [row_h]
+    imul rax, r12
     cmp [scroll], rax
     jle 2f
     mov [scroll], rax
-2:  add rax, ROW+44*U
+2:  movsxd rcx, dword ptr [row_h]
+    lea rax, [rax+rcx+44*U]
     mov ecx, [page+12]
     sub rax, rcx
     cmp [scroll], rax

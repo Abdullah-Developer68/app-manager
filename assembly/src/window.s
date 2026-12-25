@@ -86,7 +86,8 @@ fn draw_window, 8
     add r15d, U
     sub r12d, 2*U
     sub r13d, 2*U
-    at r14d, r15d, r12d, TOOLBAR
+    mov eax, [toolbar_h]
+    at r14d, r15d, r12d, eax
     call toolbar
     call works_running
     mov rbx, rax
@@ -98,8 +99,8 @@ fn draw_window, 8
     at r14d, eax, r12d, 32*U
     call status_line
     sub r13d, 32*U
-2:  add r15d, TOOLBAR
-    sub r13d, TOOLBAR
+2:  add r15d, [toolbar_h]
+    sub r13d, [toolbar_h]
     # the details stand beside the page
     cmp dword ptr [pref_details], 0
     je 3f
@@ -164,17 +165,10 @@ fn top_bar, 4
     add r12d, 32*U
     lea eax, [r13+18*U+U/2]
     put_lit r12d, eax, "App Manager"
-    # the buttons of the window on the right
+    # the field for searching, as wide as the buttons of the window leave it
     mov edi, [buttons_right]
     call buttons_wide
     mov r14d, eax
-    mov esi, [in_x]
-    add esi, [in_w]
-    sub esi, 10*U
-    sub esi, eax
-    mov edi, [buttons_right]
-    call window_buttons
-    # and the field for searching in between
     mov eax, [in_x]
     add eax, SIDEBAR
     lea ecx, [r13+10*U]
@@ -183,6 +177,13 @@ fn top_bar, 4
     sub edx, r14d
     at eax, ecx, edx, 36*U
     call search_field
+    # and these
+    mov esi, [in_x]
+    add esi, [in_w]
+    sub esi, 10*U
+    sub esi, r14d
+    mov edi, [buttons_right]
+    call window_buttons
     done
 .globl do_nothing
 leaf do_nothing
@@ -269,7 +270,8 @@ fn sidebar, 4
     lea ecx, [r13+14*U]
     inv put, r14, r15
     add r13d, 39*U
-3:  at r12d, r13d, SIDEBAR-20*U, 34*U
+3:  mov eax, [nav_h]
+    at r12d, r13d, SIDEBAR-20*U, eax
     mov edi, offset do_filter
     mov esi, ebx
     movzx edx, byte ptr [filter_icons+rbx]
@@ -309,7 +311,7 @@ fn sidebar, 4
     lea edx, [r12+SIDEBAR-31*U]
     lea ecx, [r13+7*U+U/2]
     call put_right
-45: add r13d, 36*U
+45: add r13d, [nav_step]
     inc ebx
     jmp 1b
 5:  # at the lower end
@@ -386,7 +388,8 @@ fn toolbar, 4
     mov r13d, [bx_y]
     # its lower edge
     mov eax, [bx_x]
-    lea ecx, [r13+TOOLBAR-U]
+    mov ecx, [toolbar_h]
+    lea ecx, [r13+rcx-U]
     mov edx, [bx_w]
     at eax, ecx, edx, U
     fill P_DIVIDER

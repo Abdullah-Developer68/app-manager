@@ -641,6 +641,7 @@ shadow_key: .skip 16
 root2: .float 1.41421356
 f1_15: .float 1.3225
 f4: .float 4
+f16: .float 16
 f1_25: .float 1.25
 f3: .float 3
 f10: .float 10
@@ -729,11 +730,23 @@ fn shadow, 10
     add ecx, ebx
     call in_clip
     jno 99f
+    # (from a certain size on they all have the same corners)
+    movss xmm0, [rbp+v2]
+    mulss xmm0, [f16]
+    movss xmm1, [rbp+v2+4]
+    mulss xmm1, [f4]
+    addss xmm0, xmm1
+    cvttss2si ecx, xmm0
+    add ecx, 64
     mov eax, [rbp+v1+4]
     sub eax, [rbp+v0+4]
+    cmp eax, ecx
+    cmovg eax, ecx
     mov [shadow_key], eax
     mov eax, [rbp+v1]
     sub eax, [rbp+v0]
+    cmp eax, ecx
+    cmovg eax, ecx
     mov [shadow_key+4], eax
     mov rax, [rbp+v2]
     mov [shadow_key+8], rax

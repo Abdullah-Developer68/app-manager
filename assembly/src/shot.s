@@ -97,6 +97,7 @@ fn draw_to_file, 4
     if_is rbx, r15, "tab", 20f
     if_is rbx, r15, "maximized", 21f
     if_is rbx, r15, "time", 22f
+    if_is rbx, r15, "anew", 25f
     if_is rbx, r15, "scroll", 23f
     if_is rbx, r15, "check", 24f
     lit rdi, rsi, "unknown word\n"
@@ -157,11 +158,17 @@ fn draw_to_file, 4
     mov dword ptr [win_corner], 0
     mov qword ptr [win_max], 1
     jmp 7f
+25: mov r13d, 1                     # the pane under it too, as while the window is pulled larger
+    jmp 220f
 22: # how long it takes, twenty times over
-    call ticks_us
+    xor r13d, r13d
+220: call ticks_us
     mov r12, rax
     mov ebx, 20
-221: call draw_frame
+221: test r13d, r13d
+    jz 222f
+    mov dword ptr [ground_key], 0
+222: call draw_frame
     dec ebx
     jnz 221b
     call ticks_us

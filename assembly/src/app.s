@@ -193,7 +193,15 @@ fn how_long
     call desk_changed
     jmp 7f
 41: call 8f
-5:  # the first picture
+5:  mov rax, [glass_due]
+    test rax, rax
+    jz 55f
+    cmp r12, rax
+    jl 51f
+    call pane_keep
+    jmp 55f
+51: call 8f
+55: # the first picture
     cmp qword ptr [shown_once], 0
     jne 6f
     mov rax, [began_at]

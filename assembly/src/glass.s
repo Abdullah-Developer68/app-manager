@@ -7,10 +7,13 @@
 .set MOST_HIGH, 960
 .set MOST_WIDE, 16384
 .set GRAIN, 128
+.set LOOK, 1                        # to be raised when anything here draws differently: what is kept is drawn anew then
+.set HEAD, 4096
+.set MOST_KEPT, 40 << 20
 
 .section .bss
 .balign 16
-.globl ground, wall
+.globl ground, wall, ground_key
 wall: .skip 8                       # the wallpaper: width, height, pixels; 0 while there is none
 wall_state: .skip 16                # what it was made from
 wall_asked: .skip 8
@@ -21,18 +24,29 @@ ground_bytes: .skip 8
 ground_key: .skip 48                # what it was drawn for
 new_key: .skip 48
 fields_key: .skip 32
+.globl glass_due
+glass_due: .skip 8                  # when the finished pane goes into the cache, 0 if it need not
 .balign 16
 f_deep: .skip 8                     # the wallpaper much blurred: four numbers for each of its pixels
 f_shallow: .skip 8                  # a little blurred
 f_words: .skip 8                    # the first one with everything done to it, in 64ths
+f_rim: .skip 8                      # and the second one
 g_w: .skip 4                        # its size
 g_h: .skip 4
 .balign 16
 g_inv: .skip 16                     # how much of the glass is seen through the wash, four times
 g_wash: .skip 16                    # the wash with the rest
 g_line: .skip WORK*8+16
+g_bent: .skip WORK*8+16
 g_cols: .skip MOST_WIDE*4           # for each column of the window: the pixel left of it
 g_parts: .skip MOST_WIDE*8          # and how far it is on the way to the next one, four times
+.set MOST_RIM, 512
+b_cols: .skip 2*MOST_RIM*4          # the same where the glass is bent, for the columns at the left and at the right edge
+b_parts: .skip 2*MOST_RIM*8
+b_mix: .skip 2*MOST_RIM*16          # and how much of the bent picture there is, and of the light: four times each
+r_mix: .skip 16                     # the same for a row
+g_cap: .skip 16                     # nothing gets brighter or darker than this behind the wash
+g_floor: .skip 16
 grain: .skip GRAIN*GRAIN*2
 grain_for: .skip 8
 calm_dark: .skip 5120*4             # see `calm`, for each sixteenth
@@ -276,6 +290,9 @@ fn make_ground, 8
     mov edi, offset ground_key
     mov ecx, 48
     rep movsb
+    mov qword ptr [glass_due], 0
+    call pane_kept
+    jyes 9f
     mov eax, [fb_w]
     imul eax, [fb_h]
     shl rax, 2
@@ -314,11 +331,35 @@ fn make_ground, 8
     at eax, ecx, edx, esi
     cmp dword ptr [win_corner], 0
     je 3f
-    mov edi, 0x73000000
-    mov esi, [win_corner]
-    mov edx, SHADOW
-    mov ecx, 3*U
-    call box_shadow
+    # The shadow, only where the window does not cover it: above and below, up to where its corners end, and at both sides
+    call box_dev
+    mov r12d, edi
+    mov r13d, edx
+    mov r14d, esi
+    mov r15d, ecx
+    mov eax, [win_corner]
+    call dev
+    inc eax
+    add r14d, eax
+    sub r15d, eax
+    mov [clip+12], r14d
+    call 7f
+    mov [clip+4], r15d
+    mov eax, [fb_h]
+    mov [clip+12], eax
+    call 7f
+    mov [clip+4], r14d
+    mov [clip+12], r15d
+    mov [clip+8], r12d
+    call 7f
+    mov [clip], r13d
+    mov eax, [fb_w]
+    mov [clip+8], eax
+    call 7f
+    mov dword ptr [clip], 0
+    mov dword ptr [clip+4], 0
+    mov eax, [fb_h]
+    mov [clip+12], eax
 3:  mov edi, [pal+P_WINDOW]
     cmp dword ptr [pref_glass], 0
     jne 5f
@@ -327,6 +368,9 @@ fn make_ground, 8
     cmp qword ptr [wall], 0
     je 5f
     call make_pane
+    call ticks
+    add rax, 400                    # (not while the window is pulled larger)
+    mov [glass_due], rax
     jmp 6f
 5:  mov esi, [win_corner]
     call box_fill
@@ -334,7 +378,139 @@ fn make_ground, 8
     mov [fb], rax
     movups xmm0, [rbp+v2]
     movups [clip], xmm0
+9:  done
+7:  mov edi, 0x73000000
+    mov esi, [win_corner]
+    mov edx, SHADOW
+    mov ecx, 3*U
+    sub rsp, 8
+    call box_shadow
+    add rsp, 8
+    ret
+
+# The pane takes longer than everything else that is drawn, and is mostly the one of the last time: it is kept in the cache.
+# → rax, rdx: what `ground` is drawn for
+fn pane_state
+    call sb_begin
+    say_ "glass "
+    inv sb_num, LOOK
+    xor ebx, ebx
+1:  mov dil, 32
+    call sb_char
+    mov edi, [ground_key+rbx*4]
+    call sb_num
+    inc ebx
+    cmp ebx, 8
+    jb 1b
+    mov dil, 32
+    call sb_char
+    inv sb_str, [wall_state], [wall_state+8]
+    call sb_end
     done
+# → rax, rdx: its file
+fn pane_path
+    lit rdx, rcx, "glass"
+    inv join, [own_cache], [own_cache+8]
+    done
+# Takes it from there → yes if it was there
+fn pane_kept, 2
+    cmp dword ptr [pref_glass], 0
+    jne 9f
+    cmp qword ptr [wall], 0
+    je 9f
+    call pane_path
+    inv sys_open, rax, , 0, 0
+    js 9f
+    mov rbx, rax
+    mov edi, HEAD
+    call alloc
+    mov r12, rax
+    inv sys_read, rbx, r12, HEAD
+    cmp rax, HEAD
+    jne 8f
+    call pane_state
+    cmp rdx, HEAD-1
+    ja 8f
+    cmp byte ptr [r12+rdx], 0
+    jne 8f
+    mov rsi, r12
+    mov rdi, rax
+    mov rcx, rdx
+    repe cmpsb
+    jne 8f
+    mov r13d, [fb_w]
+    imul r13d, [fb_h]
+    shl r13, 2
+    # (all of it has to be there)
+    xor esi, esi
+    mov rdi, rbx
+    mov edx, 2
+    sys 8                           # lseek
+    lea rcx, [r13+HEAD]
+    cmp rax, rcx
+    jne 8f
+    xor edi, edi
+    mov rsi, r13
+    mov edx, 3
+    mov r10d, 2                     # private: what is written to it stays here
+    mov r8, rbx
+    mov r9d, HEAD
+    sys 9                           # mmap
+    cmp rax, -4096
+    ja 8f
+    mov r12, rax
+    inv sys_close, rbx
+    cmp qword ptr [ground], 0
+    je 1f
+    inv unmap, [ground], [ground_bytes]
+1:  mov [ground], r12
+    mov [ground_bytes], r13
+    yes
+8:  inv sys_close, rbx
+9:  no
+# Puts it there
+.globl pane_keep
+fn pane_keep, 4
+    mov qword ptr [glass_due], 0
+    cmp qword ptr [ground_bytes], MOST_KEPT
+    ja 9f
+    call pane_state
+    cmp rdx, HEAD-1
+    ja 9f
+    mov r12, rax
+    mov r13, rdx
+    mov edi, HEAD
+    call alloc
+    mov rbx, rax
+    mov rdi, rax
+    mov rsi, r12
+    mov rcx, r13
+    rep movsb
+    call pane_path
+    mov [rbp+v0], rax
+    mov [rbp+v1], rdx
+    call sb_begin
+    inv sb_str, [rbp+v0], [rbp+v1]
+    mov dil, '.'
+    call sb_char
+    call getpid
+    inv sb_num, rax
+    call sb_end
+    mov [rbp+v2], rax
+    mov [rbp+v3], rdx
+    inv sys_open, rax, , 0x80241, 0600
+    js 9f
+    mov r14, rax
+    inv write_all, r14, rbx, HEAD
+    jno 8f
+    inv write_all, r14, [ground], [ground_bytes]
+    jno 8f
+    inv sys_close, r14
+    inv rename_path, [rbp+v2], [rbp+v3], [rbp+v0], [rbp+v1]
+    done
+8:  inv sys_close, r14
+    inv unlink_path, [rbp+v2], [rbp+v3]
+9:  done
 
 # ---- the pane ----
 # Holds the extremes back so text stays readable on any wallpaper: a white one ends at a mid grey under dark glass, a black one likewise
@@ -493,6 +669,9 @@ fn make_fields, 4
     mov edi, WORK*MOST_HIGH*8
     call map_private
     mov [f_words], rax
+    mov edi, WORK*MOST_HIGH*8
+    call map_private
+    mov [f_rim], rax
 4:  call calm_tables
     # the wash
     movd xmm0, dword ptr [pal+P_WINDOW]
@@ -510,6 +689,18 @@ fn make_fields, 4
     shufps xmm0, xmm0, 0
     subps xmm0, xmm1
     movaps [g_inv], xmm0
+    movaps xmm1, [v_255]
+    mulps xmm1, xmm0
+    addps xmm1, [g_wash]
+    mulps xmm1, [v_64]
+    cvtps2dq xmm1, xmm1
+    packssdw xmm1, xmm1
+    movdqa [g_cap], xmm1
+    movaps xmm1, [g_wash]
+    mulps xmm1, [v_64]
+    cvtps2dq xmm1, xmm1
+    packssdw xmm1, xmm1
+    movdqa [g_floor], xmm1
     call make_grain
     # the pixels as numbers
     mov ecx, [g_w]
@@ -558,6 +749,7 @@ fn make_fields, 4
     jnz 6b
     # and a little brighter where the rim gathers the light
     mov rsi, [f_shallow]
+    mov rdi, [f_rim]
     movss xmm5, [k_16]
     mulss xmm5, [k_118]
     shufps xmm5, xmm5, 0
@@ -566,7 +758,13 @@ fn make_fields, 4
     mulps xmm0, xmm5
     call 8f
     movaps [rsi], xmm0
+    call through_wash
+    mulps xmm0, [v_64]
+    cvtps2dq xmm0, xmm0
+    packssdw xmm0, xmm0
+    movq [rdi], xmm0
     add rsi, 16
+    add rdi, 8
     dec ecx
     jnz 7b
 9:  done
@@ -755,6 +953,8 @@ fn make_pane, 16
     mov eax, 30*U
     call dev
     inc eax
+    cmp eax, MOST_RIM
+    ja 99f
     mov [rbp+mp_rim], rax
     # what is under its round corners is needed again at the end
     mov esi, [win_corner]
@@ -792,6 +992,40 @@ fn make_pane, 16
     inc ebx
     cmp ebx, [rbp+mp_w]
     jb 2b
+    # and where the bend takes those at the edges, with the light on them
+    xor ebx, ebx
+21: mov eax, ebx
+    call rim_depth
+    movss xmm1, [c_bend+rax*4]
+    mulss xmm1, [r_field]
+    movss [rbp+v7], xmm1
+    lea r13d, [rax]
+    # at the left
+    cvtsi2ss xmm0, ebx
+    call 70f
+    mulss xmm0, [r_step]
+    addss xmm0, [r_x0]
+    subss xmm0, [k_half]
+    addss xmm0, [rbp+v7]
+    mov r14d, ebx
+    movss xmm2, [k_lit]
+    call 76f
+    # at the right, its last column first
+    mov eax, [rbp+mp_w]
+    dec eax
+    sub eax, ebx
+    cvtsi2ss xmm0, eax
+    call 70f
+    mulss xmm0, [r_step]
+    addss xmm0, [r_x0]
+    subss xmm0, [k_half]
+    subss xmm0, [rbp+v7]
+    lea r14d, [rbx+MOST_RIM]
+    movss xmm2, [k_unlit]
+    call 76f
+    inc ebx
+    cmp ebx, [rbp+mp_rim]
+    jb 21b
     # ---- the rows ----
     xor r12d, r12d
 3:  mov eax, [rbp+mp_y]
@@ -800,39 +1034,89 @@ fn make_pane, 16
     add eax, [rbp+mp_x]
     mov r13, [fb]
     lea r13, [r13+rax*4]
-    xor ebx, ebx
-    mov r14d, [rbp+mp_w]            # up to where it bends
-    mov eax, [rbp+mp_h]
-    sub eax, r12d
+    mov r15d, [rbp+mp_w]
+    sub r15d, [rbp+mp_rim]          # from here on it bends again
+    mov eax, [rbp+mp_w]
+    mov ecx, [rbp+mp_h]
+    cmp eax, ecx
+    cmova eax, ecx
+    mov ecx, [rbp+mp_rim]
+    add ecx, ecx
+    cmp eax, ecx
+    jle 47f                         # (nothing but rim)
+    # this row of the wallpaper
+    cvtsi2ss xmm0, r12d
+    call 70f
+    mulss xmm0, [r_step]
+    addss xmm0, [r_y0]
+    subss xmm0, [k_half]
+    movss [rbp+v8], xmm0
+    mov rsi, [f_words]
+    mov edi, offset g_line
+    call line_at
+    mov eax, r12d
+    mov ecx, [rbp+mp_h]
+    dec ecx
+    sub ecx, r12d
     cmp eax, [rbp+mp_rim]
-    jle 4f
-    cmp r12d, [rbp+mp_rim]
-    jl 4f
-    mov eax, [rbp+mp_rim]
-    cmp r14d, eax
-    cmovg r14d, eax
-4:  cmp ebx, r14d
-    jge 5f
-    mov edi, ebx
-    mov esi, r12d
-    call rim_pixel
-    mov [r13+rbx*4], eax
-    inc ebx
-    jmp 4b
-5:  mov r15d, [rbp+mp_w]
-    cmp r14d, r15d
-    jge 6f                          # (all of it did)
-    sub r15d, [rbp+mp_rim]
-    cmp r15d, ebx
-    jle 55f
+    jb 41f                          # at the top
+    cmp ecx, [rbp+mp_rim]
+    jb 42f                          # at the bottom
+    # one in between: bent at both ends
+    movss xmm0, [rbp+v8]
+    mov rsi, [f_rim]
+    mov edi, offset g_bent
+    call line_at
     mov edi, r12d
-    mov esi, ebx
+    xor esi, esi
+    mov edx, [rbp+mp_rim]
+    mov rcx, r13
+    call rim_left
+    mov edi, r12d
+    mov esi, [rbp+mp_rim]
     mov edx, r15d
     mov rcx, r13
     call flat_row
+    mov edi, r12d
+    mov esi, r15d
+    mov edx, [rbp+mp_w]
+    mov rcx, r13
+    call rim_right
+    jmp 6f
+41: call rim_depth
+    movss xmm3, [k_lit]
+    movss xmm1, [c_bend+rax*4]
+    mulss xmm1, [r_field]
+    jmp 43f
+42: mov eax, ecx
+    call rim_depth
+    movss xmm3, [k_unlit]
+    xorps xmm1, xmm1
+    subss xmm1, [c_bend+rax*4]
+    mulss xmm1, [r_field]
+43: movss xmm2, xmm3
+    movss [rbp+v7], xmm1
+    mov edi, offset r_mix
+    call mix_at
+    movss xmm0, [rbp+v8]
+    addss xmm0, [rbp+v7]
+    mov rsi, [f_rim]
+    mov edi, offset g_bent
+    call line_at
+    mov edi, r12d
+    mov esi, [rbp+mp_rim]
+    mov edx, r15d
+    mov rcx, r13
+    call rim_row
+    # the corners of it
+    xor ebx, ebx
+    mov r14d, [rbp+mp_rim]
+    call 49f
     mov ebx, r15d
-55: mov r14d, [rbp+mp_w]
-    jmp 4b
+    jmp 48f
+47: xor ebx, ebx
+48: mov r14d, [rbp+mp_w]
+    call 49f
 6:  inc r12d
     cmp r12d, [rbp+mp_h]
     jb 3b
@@ -843,6 +1127,33 @@ fn make_pane, 16
     mov rdi, [rbp+mp_saved]
     call heap_release
 99: done
+49: # one by one: columns ebx to r14d
+    cmp ebx, r14d
+    jge 491f
+    mov edi, ebx
+    mov esi, r12d
+    call rim_pixel
+    mov [r13+rbx*4], eax
+    inc ebx
+    jmp 49b
+491: ret
+76: # one of the columns at the edges. xmm0: where it is on the wallpaper, r14d: its place in the tables, r13d: the curve, xmm2: the light
+    movss [rbp+v9], xmm0
+    mov eax, r13d
+    mov edi, r14d
+    shl edi, 4
+    add edi, offset b_mix
+    call mix_at
+    movss xmm0, [rbp+v9]
+    mov eax, [g_w]
+    call 75f
+    mov [b_cols+r14*4], eax
+    mulss xmm0, [k_32k]
+    cvttss2si eax, xmm0
+    movd xmm1, eax
+    pshuflw xmm1, xmm1, 0
+    movq [b_parts+r14*8], xmm1
+    ret
 70: # xmm0: a pixel → its middle
     addss xmm0, [k_half]
     ret
@@ -958,18 +1269,44 @@ fn make_pane, 16
     pop rbx
     ret
 
-# The even part of a row. edi: row, esi, edx: columns from and to, rcx: the row in the picture
-fn flat_row
-    mov r12d, edi
-    mov r13d, esi
-    mov r14d, edx
-    mov r15, rcx
-    # this row of the wallpaper
-    cvtsi2ss xmm0, edi
+# eax: how many pixels lie between this one and the edge → eax: its place on the curves
+leaf rim_depth
+    cvtsi2ss xmm0, eax
     addss xmm0, [k_half]
-    mulss xmm0, [r_step]
-    addss xmm0, [r_y0]
-    subss xmm0, [k_half]
+    mulss xmm0, [r_scale]
+    movss xmm1, [k_rim]
+    subss xmm1, xmm0
+    xorps xmm0, xmm0
+    maxss xmm1, xmm0
+    mulss xmm1, [k_irim]
+    cvtss2si eax, xmm1
+    cmp eax, CURVES-1
+    jbe 1f
+    mov eax, CURVES-1
+1:  ret
+# eax: a place on the curves, xmm2: how much light falls on that edge, rdi: where to: how much of the bent picture there is, and of the light
+leaf mix_at
+    movss xmm0, [c_mix+rax*4]
+    mulss xmm0, [k_32k]
+    cvtss2si ecx, xmm0
+    mulss xmm2, [c_light+rax*4]
+    mulss xmm2, [g_inv]
+    mulss xmm2, [v_64]
+    cvtss2si edx, xmm2
+    movd xmm0, ecx
+    pshuflw xmm0, xmm0, 0
+    movd xmm1, edx
+    pshuflw xmm1, xmm1, 0
+    punpcklqdq xmm0, xmm1
+    movdqa [rdi], xmm0
+    ret
+.section .rodata
+.balign 4
+k_lit: .float 63.840620             # 20 + 62 * 0.707: at the top and at the left
+k_unlit: .float 38.384776           # 20 + 26 * 0.707
+
+# A row of the wallpaper, between two of them. xmm0: which, rsi: field, rdi: where to
+leaf line_at
     xorps xmm1, xmm1
     maxss xmm0, xmm1
     mov ecx, [g_h]
@@ -989,51 +1326,132 @@ fn flat_row
     cmovg edx, ecx
     imul eax, [g_w]
     imul edx, [g_w]
-    mov rsi, [f_words]
-    lea rdi, [rsi+rdx*8]
+    lea rdx, [rsi+rdx*8]
     lea rsi, [rsi+rax*8]
     mov ecx, [g_w]
     xor eax, eax
 1:  movdqu xmm0, [rsi+rax*8]
-    movdqu xmm1, [rdi+rax*8]
+    movdqu xmm1, [rdx+rax*8]
     psubw xmm1, xmm0
     pmulhw xmm1, xmm5
     paddw xmm1, xmm1
     paddw xmm0, xmm1
-    movdqu [g_line+rax*8], xmm0
+    movdqu [rdi+rax*8], xmm0
     add eax, 2
     cmp eax, ecx
     jb 1b
     # (the last one twice)
-    mov rax, [g_line+rcx*8-8]
-    mov [g_line+rcx*8], rax
-    and r12d, GRAIN-1
-    imul r12d, r12d, GRAIN*2
-    add r12d, offset grain
+    mov rax, [rdi+rcx*8-8]
+    mov [rdi+rcx*8], rax
+    ret
+
+# Part of a row, from g_line. edi: row, esi, edx: columns from and to, rcx: the row in the picture
+.macro grain_row
+    and edi, GRAIN-1
+    imul edi, edi, GRAIN*2
+    add edi, offset grain
     pcmpeqd xmm6, xmm6
     pslld xmm6, 24
-2:  mov eax, [g_cols+r13*4]
-    movq xmm0, [g_line+rax*8]
-    movq xmm1, [g_line+rax*8+8]
-    psubw xmm1, xmm0
-    movq xmm2, [g_parts+r13*8]
-    pmulhw xmm1, xmm2
-    paddw xmm1, xmm1
-    paddw xmm0, xmm1
-    mov ecx, r13d
-    and ecx, GRAIN-1
-    movzx eax, word ptr [r12+rcx*2]
+.endm
+# to: the pixel between two of a line
+.macro between to, other, line, cols, parts, at
+    mov eax, [\cols+\at*4]
+    movq \to, [\line+rax*8]
+    movq \other, [\line+rax*8+8]
+    psubw \other, \to
+    movq xmm2, [\parts+\at*8]
+    pmulhw \other, xmm2
+    paddw \other, \other
+    paddw \to, \other
+.endm
+.macro grained
+    mov eax, esi
+    and eax, GRAIN-1
+    movzx eax, word ptr [rdi+rax*2]
     movd xmm3, eax
     pshuflw xmm3, xmm3, 0
     paddw xmm0, xmm3
     psraw xmm0, 6
     packuswb xmm0, xmm0
     por xmm0, xmm6
-    movd dword ptr [r15+r13*4], xmm0
-    inc r13d
-    cmp r13d, r14d
-    jb 2b
-    done
+    movd dword ptr [rcx+rsi*4], xmm0
+.endm
+leaf flat_row
+    grain_row
+1:  cmp esi, edx
+    jge 2f
+    between xmm0, xmm1, g_line, g_cols, g_parts, rsi
+    grained
+    inc esi
+    jmp 1b
+2:  ret
+# The same where it is bent: the bent row from g_bent. The first two at the upper and lower edge, with what r_mix says
+.macro bent_with mix
+    psubw xmm4, xmm0
+    pmulhw xmm4, [\mix]
+    paddw xmm4, xmm4
+    paddw xmm0, xmm4
+.endm
+.macro held_back
+    pminsw xmm0, xmm8
+    pmaxsw xmm0, xmm9
+.endm
+leaf rim_row
+    grain_row
+    movdqa xmm8, [g_cap]
+    movdqa xmm9, [g_floor]
+    movdqa xmm7, [r_mix]
+    movdqa xmm10, xmm7
+    punpckhqdq xmm10, xmm10
+1:  cmp esi, edx
+    jge 2f
+    between xmm0, xmm1, g_line, g_cols, g_parts, rsi
+    between xmm4, xmm1, g_bent, g_cols, g_parts, rsi
+    psubw xmm4, xmm0
+    pmulhw xmm4, xmm7
+    paddw xmm4, xmm4
+    paddw xmm0, xmm4
+    paddw xmm0, xmm10
+    held_back
+    grained
+    inc esi
+    jmp 1b
+2:  ret
+# At the left and at the right edge, with a place on the wallpaper and a mix for each column
+.macro rim_columns
+1:  cmp esi, edx
+    jge 2f
+    between xmm0, xmm1, g_line, g_cols, g_parts, rsi
+    between xmm4, xmm1, g_bent, b_cols, b_parts, r8
+    mov eax, r8d
+    shl eax, 4
+    bent_with b_mix+rax
+    movq xmm4, [b_mix+rax+8]
+    paddw xmm0, xmm4
+    held_back
+    grained
+    inc esi
+.endm
+leaf rim_left
+    grain_row
+    movdqa xmm8, [g_cap]
+    movdqa xmm9, [g_floor]
+    mov r8d, esi
+    rim_columns
+    inc r8d
+    jmp 1b
+2:  ret
+leaf rim_right
+    grain_row
+    movdqa xmm8, [g_cap]
+    movdqa xmm9, [g_floor]
+    mov r8d, edx
+    sub r8d, esi
+    add r8d, MOST_RIM-1
+    rim_columns
+    dec r8d
+    jmp 1b
+2:  ret
 
 # A pixel of the rim. edi, esi: where in the window → eax
 leaf rim_pixel

@@ -7,6 +7,12 @@
 .set FONT_UPEM, 8
 
 .section .bss
+.globl row_h, toolbar_h, nav_h, nav_step
+.balign 4
+row_h: .skip 4                      # of a row of the list, in whole pixels
+toolbar_h: .skip 4
+nav_h: .skip 4
+nav_step: .skip 4
 .balign 16
 .globl dev_k, bx_x, bx_y, bx_w, bx_h, view, dry, zones, zone_count, hot, down, focus, focus_seen, screen_scale, spins, spin_box, mouse_x, mouse_y
 bx_x: .skip 4                       # the box that is worked on, in units
@@ -55,6 +61,20 @@ leaf set_scale
     cvtsi2ss xmm0, edi
     mulss xmm0, [u_i7680]
     movss [px_unit], xmm0
+    # what adds up down a list is a whole number of pixels, as in GPUI
+    mov eax, ROW
+    call whole
+    mov [row_h], eax
+    mov eax, TOOLBAR
+    call whole
+    mov [toolbar_h], eax
+    mov eax, 2*U
+    call whole
+    mov [nav_step], eax
+    mov eax, 34*U
+    call whole
+    mov [nav_h], eax
+    add [nav_step], eax
     push rdi
     mov edi, offset icon_kept
     mov ecx, I_COUNT*ICON_SIZES*2
@@ -63,6 +83,16 @@ leaf set_scale
     pop rdi
     jmp letters_forget
 
+# eax: units → eax: units that make whole pixels. Changes ecx and edx too.
+leaf whole
+    call dev
+    imul eax, eax, 7680
+    mov ecx, [screen_scale]
+    shr ecx, 1
+    add eax, ecx
+    xor edx, edx
+    div dword ptr [screen_scale]
+    ret
 # eax: units → eax: pixels. A half goes to the lower one, as in GPUI. Changes nothing else.
 leaf dev
     cdqe
@@ -89,7 +119,24 @@ leaf box_dev
     add eax, [bx_h]
     call dev
     mov ecx, eax
-    ret
+    # a line is as thick wherever it is
+    cmp dword ptr [bx_w], U
+    jne 1f
+    call line_dev
+    lea edx, [rdi+rax]
+1:  cmp dword ptr [bx_h], U
+    jne 2f
+    call line_dev
+    lea ecx, [rsi+rax]
+2:  ret
+# → eax: how many pixels thick a line is
+leaf line_dev
+    mov eax, U
+    call dev
+    test eax, eax
+    jnz 1f
+    inc eax
+1:  ret
 # esi: units → xmm0: pixels, not rounded
 leaf units_float
     cvtsi2ss xmm0, esi
