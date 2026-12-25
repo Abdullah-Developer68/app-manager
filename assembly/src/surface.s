@@ -406,10 +406,11 @@ fn cursor_fit
     mov ecx, [rdi+S_CURSOR]
     call picture_fit
 9:  done
-# → yes if the desktop has not said yet how large the window is to be: until then there must not be a picture
+# → yes if the desktop has not said yet how large the window is to be: until then there must not be a picture. (Not even before it becomes
+# a window: GNOME shows pictures of the graphics card once they are finished, which can be after that. It then starts over with the window.)
 leaf waits
-    cmp dword ptr [r13+S_ROLE], 0
-    je 1f
+    cmp dword ptr [r13+S_CURSOR], 0
+    jne 1f
     cmp dword ptr [r13+S_READY], 0
     jne 1f
     mov eax, 1
@@ -540,6 +541,8 @@ fn role_try, 1
     cmp dword ptr [r12+S_ROLE], 0
     jne 9f
     # Nothing may be on it to begin with. (What is there already is shown again as soon as that is allowed.)
+    cmp dword ptr [r12+S_SHOWN], 0
+    je 0f
     req [r12+S_ID], 1, 0, 0, 0
     req [r12+S_ID], 6
     mov eax, [r12+S_LAST]
@@ -550,7 +553,7 @@ fn role_try, 1
     setnz al
     movzx eax, al
     mov [r12+S_HOLD], eax
-    mov dword ptr [r12+S_READY], 0
+0:  mov dword ptr [r12+S_READY], 0
     mov dword ptr [r12+S_SHOWN], 0
     mov dword ptr [r12+S_PEND], 0
     mov dword ptr [r12+S_STATE], 0
@@ -874,6 +877,29 @@ fn popup_tells
     xr 10, 0, [r13+W_ID]
     done
 
+# rdi: surface: what has waited is shown
+fn held_show
+    mov rbx, rdi
+    cmp dword ptr [rbx+S_HOLD], 0
+    je 6f
+    mov dword ptr [rbx+S_HOLD], 0
+    xor eax, eax
+    cmp dword ptr [rbx+S_HB], 0
+    setne al
+    mov [rbx+S_SHOWN], eax
+    req [rbx+S_ID], 1, [rbx+S_HB], [rbx+S_HX], [rbx+S_HY]
+    req [rbx+S_ID], 9, 0, 0, 0x7fffffff, 0x7fffffff
+6:  mov eax, [rbx+S_FRAME]
+    test eax, eax
+    jz 61f
+    mov dword ptr [rbx+S_FRAME], 0
+    req [rbx+S_ID], 3, eax
+61: # (GNOME takes a menu away again if this comes before its first picture)
+    cmp dword ptr [rbx+S_SHOWN], 0
+    je 9f
+    req [rbx+S_ID], 6
+9:  done
+
 # Everything has been said: the size applies from the next picture on
 fn xdg_tells, 1
     test esi, esi
@@ -921,25 +947,7 @@ fn xdg_tells, 1
     mov [r12+W_H], eax
 2:  inv window_place, r12
     inv surface_fit, rbx
-5:  # what has waited
-    cmp dword ptr [rbx+S_HOLD], 0
-    je 6f
-    mov dword ptr [rbx+S_HOLD], 0
-    xor eax, eax
-    cmp dword ptr [rbx+S_HB], 0
-    setne al
-    mov [rbx+S_SHOWN], eax
-    req [rbx+S_ID], 1, [rbx+S_HB], [rbx+S_HX], [rbx+S_HY]
-    req [rbx+S_ID], 9, 0, 0, 0x7fffffff, 0x7fffffff
-6:  mov eax, [rbx+S_FRAME]
-    test eax, eax
-    jz 61f
-    mov dword ptr [rbx+S_FRAME], 0
-    req [rbx+S_ID], 3, eax
-61: # (GNOME takes a menu away again if this comes before its first picture)
-    cmp dword ptr [rbx+S_SHOWN], 0
-    je 9f
-    req [rbx+S_ID], 6
+5:  inv held_show, rbx
 9:  done
 7:  # edi: units, not below 0 → eax: pixels
     xor eax, eax

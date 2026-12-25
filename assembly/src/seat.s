@@ -221,8 +221,10 @@ fn ask_cursor
     mov rdi, [objects+rdi+8]
     test rdi, rdi
     jz 2f
-    mov [rdi+S_CURSOR], r14d
+    mov r13, rdi
+    mov [r13+S_CURSOR], r14d
     call cursor_fit
+    inv held_show, r13
 2:  lea rdi, [rbx+16]
     call 7f
     lea rdi, [rbx+20]

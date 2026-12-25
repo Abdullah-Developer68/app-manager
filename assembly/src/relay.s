@@ -116,10 +116,6 @@ t_drm:
     asks ask_drm_buffer, K_BUFFER
     asks ask_drm_buffer, K_BUFFER
     asks ask_prime_buffer, K_BUFFER
-t_syncs:
-    asks 0, 0, DIES
-    asks 0, K_SYNC
-    asks pass_fd, K_TIMELINE
 t_dies:                             # for all that can only be destroyed, or whose other requests need nothing
     asks 0, 0, DIES
 t_shell:
@@ -158,14 +154,12 @@ kind_tab:
     kind to_x, t_params, 4
     kind feedback_tells
     kind to_x, t_drm, 4
-    kind to_x, t_syncs, 3
-    kind to_x
-    kind to_x
     kind to_x, t_dies, 0
     kind to_x, t_shell, 2
     kind to_x, t_link, 2
 
 # What the desktop offers that Xwayland is to know about. Not that it can enlarge things, for one, nor how large screens are in its units.
+# (Nor explicit synchronisation: that forbids holding pictures back, see waits in surface.s.)
 .macro offers name, kind
     .pushsection .rodata.text, "a", @progbits
 771: .ascii "\name"
@@ -183,7 +177,6 @@ offered:
     offers "zwp_linux_dmabuf_v1", K_DMABUF
     offers "zwp_pointer_constraints_v1", K_CONSTRAINTS
     offers "wl_drm", K_DRM
-    offers "wp_linux_drm_syncobj_manager_v1", K_SYNCS
 offered_here:
     offers "xwayland_shell_v1", K_SHELL
     .quad 0

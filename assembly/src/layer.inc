@@ -25,13 +25,10 @@
 .set K_PARAMS, 20
 .set K_FEEDBACK, 21
 .set K_DRM, 22
-.set K_SYNCS, 23
-.set K_SYNC, 24
-.set K_TIMELINE, 25
-.set K_CALLBACK, 26
-.set K_SHELL, 27                    # these two are only between Xwayland and us
-.set K_LINK, 28
-.set K_COUNT, 29
+.set K_CALLBACK, 23
+.set K_SHELL, 24                    # these two are only between Xwayland and us
+.set K_LINK, 25
+.set K_COUNT, 26
 
 # ---- a surface ----
 .set S_NEXT, 0
