@@ -228,6 +228,19 @@ impl SurfaceRole {
         }
     }
 
+    /// The height of the title bar we draw above a window that is this wide, in the units of the desktop.
+    fn above(&self, width: i32) -> i32 {
+        match self {
+            SurfaceRole::Toplevel(Some(t)) => match &t.decoration.satellite {
+                Some(d) if d.will_draw_decorations(width) => {
+                    DecorationsDataSatellite::TITLEBAR_HEIGHT
+                }
+                _ => 0,
+            },
+            _ => 0,
+        }
+    }
+
     fn destroy(&mut self) {
         match self {
             SurfaceRole::Toplevel(Some(t)) => {
@@ -267,6 +280,8 @@ struct PopupData {
     popup: XdgPopup,
     positioner: XdgPositioner,
     xdg: XdgSurfaceData,
+    /// The height of the parent's title bar: for the desktop, the parent begins there.
+    above: i32,
 }
 
 trait Event {
@@ -1169,7 +1184,8 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             SurfaceRole::Popup(Some(popup)) => {
                 popup.positioner.set_offset(
                     ((event.x() as i32 - win.output_offset.x) as f64 / scale_factor.0) as i32,
-                    ((event.y() as i32 - win.output_offset.y) as f64 / scale_factor.0) as i32,
+                    ((event.y() as i32 - win.output_offset.y) as f64 / scale_factor.0) as i32
+                        + popup.above,
                 );
                 popup.positioner.set_size(
                     1.max((event.width() as f64 / scale_factor.0) as i32),
@@ -1757,14 +1773,15 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         );
         let x = ((window.attrs.dims.x - parent_dims.x) as f64 / initial_scale) as i32;
         let y = ((window.attrs.dims.y - parent_dims.y) as f64 / initial_scale) as i32;
-        positioner.set_offset(x, y);
+        let above = parent_role.above(event::units_in(parent_dims.width, initial_scale));
+        positioner.set_offset(x, y + above);
         positioner.set_anchor(Anchor::TopLeft);
         positioner.set_gravity(Gravity::BottomRight);
         positioner.set_anchor_rect(
             0,
             0,
             (parent_window.attrs.dims.width as f64 / initial_scale) as i32,
-            (parent_window.attrs.dims.height as f64 / initial_scale) as i32,
+            (parent_window.attrs.dims.height as f64 / initial_scale) as i32 + above,
         );
         positioner
             .set_constraint_adjustment(ConstraintAdjustment::SlideX | ConstraintAdjustment::SlideY);
@@ -1778,6 +1795,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         PopupData {
             popup,
             positioner,
+            above,
             xdg: XdgSurfaceData {
                 surface: xdg,
                 configured: false,

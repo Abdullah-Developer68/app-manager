@@ -31,6 +31,11 @@ library, with one copy running for each app that has its own scale.
   program (`server/selection.rs`, `xstate/selection.rs`).
 - After an app set the clipboard in the background, or before it had the keyboard, it no longer got what was copied elsewhere.
 - Closing a window that only had marked text lost the clipboard.
+- Text copied from older apps, which only offer it as `UTF8_STRING`, could not be pasted into apps of the desktop
+  (`xstate/selection.rs`).
+- Menus of a window with one of our title bars opened too high by its height, and clicks then met the wrong entry (`server/mod.rs`,
+  `server/event.rs`).
+- After the scale of the screen changed, a window stayed blurred until its app drew something new (`server/event.rs`).
 
 To see the changes:
 
